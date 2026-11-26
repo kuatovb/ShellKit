@@ -1287,7 +1287,7 @@ function Copy-StreamWithLimit {
     return $memStream
 }
 
-function Ensure-ArchiveTempRoot {
+function Initialize-ArchiveTempRoot {
     [CmdletBinding()]
     param()
 
@@ -1404,7 +1404,7 @@ function Search-ZipArchiveStream {
                             -State $State
                     }
                     else {
-                        $tempRoot = Ensure-ArchiveTempRoot
+                        $tempRoot = Initialize-ArchiveTempRoot
                         $safeNestedName = 'nested_{0}{1}' -f ([System.Guid]::NewGuid().ToString('N').Substring(0, 10)), $nestedExt
                         $tempNestedPath = Join-Path -Path $tempRoot -ChildPath $safeNestedName
                         [System.IO.File]::WriteAllBytes($tempNestedPath, $memStream.ToArray())
@@ -1568,7 +1568,7 @@ function Search-SevenZipArchiveFile {
     }
 
     # 2. Безопасная временная распаковка в изолированный каталог
-    $tempRoot = Ensure-ArchiveTempRoot
+    $tempRoot = Initialize-ArchiveTempRoot
     $extractDir = Join-Path -Path $tempRoot -ChildPath ('ext_{0}' -f ([System.Guid]::NewGuid().ToString('N').Substring(0, 10)))
     $null = New-Item -Path $extractDir -ItemType Directory -Force -Confirm:$false
 
