@@ -1,0 +1,30 @@
+# Generated test outputs and temporary files
+tests/test_output/
+*.log
+*.tmp
+*.bak
+
+# Archives generated locally during runs/tests
+*.7z
+*.zip
+*.tar
+*.gz
+
+# Secrets and local environment files
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+
+# Go build/test artifacts
+*.exe
+*.out
+*.test
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
