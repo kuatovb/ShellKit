@@ -17,7 +17,8 @@
                           - выбор формата архива (-ArchiveType) и проверку допустимой степени сжатия (-CompressionLevel)
                             с подсказками [ПОДСКАЗКА];
                           - безопасное чтение заблокированных файлов, проверку целостности (7z t), защиту от перезаписи,
-                            удаление исходных файлов после проверки (-RemoveSource) и вывод справки (-Help).
+                            удаление исходных файлов после проверки (-RemoveSource), гибкое логирование
+                            (-LogPath, -LogSplit None|Day|Hour, -LogMode Append|Overwrite, -LogRetentionDays) и вывод справки (-Help).
     Поддерживаемая ОС:  Windows 10 / 11, Windows Server 2016 / 2019 / 2022 / 2025
                         (Windows PowerShell 5.1 и PowerShell 7+).
     Требования:         Установленный архиватор 7-Zip (7z.exe).
@@ -100,6 +101,18 @@ param(
     [Parameter(Mandatory = $false, HelpMessage = 'Путь к лог-файлу.')]
     [string]$LogPath,
 
+    [Parameter(Mandatory = $false, HelpMessage = 'Разделение логов по времени: None (по умолчанию — один файл), Day (по дням: name_yyyy-MM-dd.log), Hour (по часам: name_yyyy-MM-dd_HH.log).')]
+    [Alias('LogPeriod', 'LogInterval', 'LogRotation')]
+    [string]$LogSplit = 'None',
+
+    [Parameter(Mandatory = $false, HelpMessage = 'Режим записи в лог при запуске: Append (по умолчанию — дописывать) или Overwrite (очистить и записать заново).')]
+    [Alias('LogWriteMode')]
+    [string]$LogMode = 'Append',
+
+    [Parameter(Mandatory = $false, HelpMessage = 'Удалять старые лог-файлы этой задачи старше N дней (0 или не задано — не удалять).')]
+    [Alias('LogMaxAgeDays', 'LogKeepDays', 'KeepLogDays')]
+    [object]$LogRetentionDays = $null,
+
     [Parameter(Mandatory = $false, HelpMessage = 'Перезаписать существующий архив (с созданием резервной копии _prev_).')]
     [switch]$Force,
 
@@ -124,6 +137,10 @@ $ErrorActionPreference = 'Stop'
 
 $script:MaxLogSizeBytes = 5 * 1024 * 1024
 $script:InvariantCulture = [System.Globalization.CultureInfo]::InvariantCulture
+$script:ResolvedLogPath = $null
+$script:ResolvedLogSplit = 'None'
+$script:ResolvedLogMode = 'Append'
+$script:EffectiveLogRetentionDays = 0
 
 # Спецификация форматов архивов и допустимых для них степеней сжатия в 7-Zip
 $script:ArchiveFormatSpecs = [ordered]@{
@@ -250,7 +267,9 @@ function Show-ConsoleHelp {
       [-DestinationDir <папка>] [-SortBy <None|Day|Month|Year>]
       [-FolderSortBy <None|Day|Month|Year|MonthDay|YearMonth|YearMonthDay>]
       [-ArchiveName <префикс>] [-DateFormat <формат>]
-      [-RemoveSource] [-Update | -Force] [-LogPath <путь>] [-WhatIf]
+      [-RemoveSource] [-Update | -Force]
+      [-LogPath <путь>] [-LogSplit <None|Day|Hour>] [-LogMode <Append|Overwrite>]
+      [-LogRetentionDays <N>] [-WhatIf]
 
   .\Archive-FilesTo7z.ps1 -Help
 
@@ -258,6 +277,8 @@ function Show-ConsoleHelp {
   Archive-FilesTo7z.bat "SourcePath" ["DestinationDir"] ["FileFilter"]
       [--sort <none|day|month|year>] [--folder-sort <режим>]
       [--name <префикс>] [--date-format <формат>]
+      [--log <путь>] [--log-split <none|day|hour>]
+      [--log-mode <append|overwrite> | --log-overwrite] [--log-retention <N>]
       [--force|--update|--whatif|--delete]
 
   Archive-FilesTo7z.bat "SourcePath" ["DestinationDir"] ["FileFilter"] [CompressionLevel] [Mode] ["LogPath"] ["ArchiveType"] [--delete] [SortBy] [ArchiveName] [DateFormat] [FolderSortBy]
@@ -293,7 +314,16 @@ function Show-ConsoleHelp {
                              (алиасы: -DeleteSource, -DeleteAfterArchive). По умолчанию: файлы НЕ удаляются.
   -Update                    Безопасно дополнить/обновить существующий архив новыми файлами.
   -Force                     Пересоздать существующий архив (старый сохранится в *_prev_HHmmss.<ext>).
-  -LogPath                   Путь к лог-файлу (UTF-8, авторотация при 5 МБ).
+  -LogPath                   Путь к лог-файлу (UTF-8, авторотация по размеру при 5 МБ).
+  -LogSplit (-LogPeriod)     Деление логов по времени:
+                               None — один файл (по умолчанию, как указано в -LogPath)
+                               Day  — отдельный файл на день (name_yyyy-MM-dd.log)
+                               Hour — отдельный файл на час (name_yyyy-MM-dd_HH.log)
+  -LogMode (-LogWriteMode)   Режим записи в лог при запуске:
+                               Append    — дописывать в существующий файл (по умолчанию)
+                               Overwrite — очистить файл лога и записать с нуля
+  -LogRetentionDays          Удалять старые лог-файлы этой задачи старше N дней
+  (-LogKeepDays)             (0 или не указано — автоудаление выключено, по умолчанию).
   -WhatIf                    Режим предварительного просмотра (Dry Run) без записи на диск.
 
 ПОДДЕРЖИВАЕМЫЕ ТИПЫ АРХИВОВ И ДОПУСТИМЫЕ СТЕПЕНИ СЖАТИЯ:
@@ -342,6 +372,203 @@ function Show-ConsoleHelp {
     Write-Output $helpText
 }
 
+function Resolve-LogSplitMode {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$InputMode
+    )
+
+    if ([string]::IsNullOrWhiteSpace($InputMode)) {
+        return 'None'
+    }
+
+    switch ($InputMode.Trim().ToLowerInvariant()) {
+        'none'   { return 'None' }
+        'off'    { return 'None' }
+        'single' { return 'None' }
+        'day'    { return 'Day' }
+        'daily'  { return 'Day' }
+        'd'      { return 'Day' }
+        'hour'   { return 'Hour' }
+        'hourly' { return 'Hour' }
+        'h'      { return 'Hour' }
+        default  { return $null }
+    }
+}
+
+function Resolve-LogWriteMode {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$InputMode
+    )
+
+    if ([string]::IsNullOrWhiteSpace($InputMode)) {
+        return 'Append'
+    }
+
+    switch ($InputMode.Trim().ToLowerInvariant()) {
+        'append'    { return 'Append' }
+        'add'       { return 'Append' }
+        'a'         { return 'Append' }
+        'overwrite' { return 'Overwrite' }
+        'truncate'  { return 'Overwrite' }
+        'clear'     { return 'Overwrite' }
+        'reset'     { return 'Overwrite' }
+        'new'       { return 'Overwrite' }
+        'rewrite'   { return 'Overwrite' }
+        'w'         { return 'Overwrite' }
+        default     { return $null }
+    }
+}
+
+function Get-ActiveLogFilePath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BaseLogPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$SplitMode,
+
+        [Parameter(Mandatory = $true)]
+        [datetime]$Timestamp
+    )
+
+    if ($SplitMode -eq 'None') {
+        return $BaseLogPath
+    }
+
+    $logDir = [System.IO.Path]::GetDirectoryName($BaseLogPath)
+    $nameNoExt = [System.IO.Path]::GetFileNameWithoutExtension($BaseLogPath)
+    $ext = [System.IO.Path]::GetExtension($BaseLogPath)
+
+    $suffix = switch ($SplitMode) {
+        'Day'   { $Timestamp.ToString('yyyy-MM-dd', $script:InvariantCulture) }
+        'Hour'  { $Timestamp.ToString('yyyy-MM-dd_HH', $script:InvariantCulture) }
+        default { '' }
+    }
+
+    $splitFileName = '{0}_{1}{2}' -f $nameNoExt, $suffix, $ext
+    if ([string]::IsNullOrWhiteSpace($logDir)) {
+        return $splitFileName
+    }
+    return (Join-Path -Path $logDir -ChildPath $splitFileName)
+}
+
+function Invoke-LogRetentionCleanup {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BaseLogPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ActiveLogPath,
+
+        [Parameter(Mandatory = $true)]
+        [int]$RetentionDays
+    )
+
+    if ($RetentionDays -le 0) {
+        return
+    }
+
+    $logDir = [System.IO.Path]::GetDirectoryName($BaseLogPath)
+    if ([string]::IsNullOrWhiteSpace($logDir) -or -not (Test-Path -LiteralPath $logDir -PathType Container)) {
+        return
+    }
+
+    $baseNameNoExt = [System.IO.Path]::GetFileNameWithoutExtension($BaseLogPath)
+    $baseExt = [System.IO.Path]::GetExtension($BaseLogPath)
+    $escapedBase = [regex]::Escape($baseNameNoExt)
+    $escapedExt = [regex]::Escape($baseExt)
+
+    # Строгий шаблон: только лог-файлы с тем же базовым именем (дневные, часовые и .old)
+    $splitPattern = '^{0}_\d{{4}}-\d{{2}}-\d{{2}}(_\d{{2}})?{1}(\.old)?$' -f $escapedBase, $escapedExt
+    $oldSinglePattern = '^{0}{1}\.old$' -f $escapedBase, $escapedExt
+
+    $cutoffDate = (Get-Date).AddDays(-$RetentionDays)
+    $activeNorm = [System.IO.Path]::GetFullPath($ActiveLogPath)
+
+    $deletedCount = 0
+    $errorCount = 0
+
+    $candidateFiles = @(Get-ChildItem -LiteralPath $logDir -File -Force -ErrorAction SilentlyContinue)
+    foreach ($fileItem in $candidateFiles) {
+        if ($fileItem.FullName.Equals($activeNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+
+        $matchesManagedLog = ($fileItem.Name -imatch $splitPattern) -or ($fileItem.Name -imatch $oldSinglePattern)
+        if (-not $matchesManagedLog) {
+            continue
+        }
+
+        if ($fileItem.LastWriteTime -lt $cutoffDate) {
+            if ($WhatIfPreference) {
+                Write-Log -Level 'INFO' -Message ('Режим предварительного просмотра (-WhatIf): был бы удалён устаревший лог-файл "{0}" (старше {1} дн.).' -f $fileItem.FullName, $RetentionDays)
+            }
+            else {
+                try {
+                    Remove-Item -LiteralPath $fileItem.FullName -Force -Confirm:$false
+                    $deletedCount++
+                    Write-Log -Level 'DEBUG' -Message ('Удалён устаревший лог-файл: "{0}"' -f $fileItem.FullName)
+                }
+                catch {
+                    $errorCount++
+                    Write-Log -Level 'WARNING' -Message ('Не удалось удалить устаревший лог-файл "{0}": {1}' -f $fileItem.FullName, $_.Exception.Message)
+                }
+            }
+        }
+    }
+
+    if (-not $WhatIfPreference -and ($deletedCount -gt 0 -or $errorCount -gt 0)) {
+        Write-Log -Level 'INFO' -Message ('Очистка старых лог-файлов (старше {0} дн.): удалено — {1}, ошибок — {2}.' -f $RetentionDays, $deletedCount, $errorCount)
+    }
+}
+
+function Initialize-FileLogging {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [bool]$LogOptionsExplicitlyUsed
+    )
+
+    if ([string]::IsNullOrWhiteSpace($script:ResolvedLogPath)) {
+        if ($LogOptionsExplicitlyUsed) {
+            Write-Log -Level 'WARNING' -Message 'Указаны параметры управления логами (-LogSplit / -LogMode / -LogRetentionDays), но параметр -LogPath не задан. Запись в файл не выполняется.'
+        }
+        return
+    }
+
+    $initialActivePath = Get-ActiveLogFilePath -BaseLogPath $script:ResolvedLogPath -SplitMode $script:ResolvedLogSplit -Timestamp (Get-Date)
+
+    if (-not $WhatIfPreference -and $script:ResolvedLogMode -eq 'Overwrite') {
+        try {
+            $logDir = Split-Path -Path $initialActivePath -Parent
+            if (-not [string]::IsNullOrWhiteSpace($logDir) -and -not (Test-Path -LiteralPath $logDir -PathType Container)) {
+                $null = New-Item -Path $logDir -ItemType Directory -Force -Confirm:$false
+            }
+            if (Test-Path -LiteralPath $initialActivePath -PathType Leaf) {
+                try {
+                    Remove-Item -LiteralPath $initialActivePath -Force -Confirm:$false
+                }
+                catch {
+                    Clear-Content -LiteralPath $initialActivePath -Force -Confirm:$false
+                }
+            }
+        }
+        catch {
+            [Console]::Error.WriteLine(('Не удалось очистить лог-файл "{0}" в режиме -LogMode Overwrite: {1}' -f $initialActivePath, $_.Exception.Message))
+        }
+    }
+
+    if ($script:EffectiveLogRetentionDays -gt 0) {
+        Invoke-LogRetentionCleanup -BaseLogPath $script:ResolvedLogPath -ActiveLogPath $initialActivePath -RetentionDays $script:EffectiveLogRetentionDays
+    }
+}
+
 function Write-Log {
     [CmdletBinding()]
     param(
@@ -357,35 +584,37 @@ function Write-Log {
         return
     }
 
-    $timestamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    $now = Get-Date
+    $timestamp = $now.ToString('yyyy-MM-dd HH:mm:ss')
     $formattedLine = '{0} [{1}] {2}' -f $timestamp, $Level, $Message
 
     switch ($Level) {
         'ERROR'   { [Console]::Error.WriteLine($formattedLine) }
-        'WARNING' { Write-Output $formattedLine }
+        'WARNING' { [Console]::Out.WriteLine($formattedLine) }
         'DEBUG'   { Write-Verbose -Message $formattedLine }
-        default   { Write-Output $formattedLine }
+        default   { [Console]::Out.WriteLine($formattedLine) }
     }
 
     if (-not $WhatIfPreference -and -not [string]::IsNullOrWhiteSpace($script:ResolvedLogPath)) {
+        $activeLogPath = Get-ActiveLogFilePath -BaseLogPath $script:ResolvedLogPath -SplitMode $script:ResolvedLogSplit -Timestamp $now
         try {
-            $logDir = Split-Path -Path $script:ResolvedLogPath -Parent
+            $logDir = Split-Path -Path $activeLogPath -Parent
             if (-not [string]::IsNullOrWhiteSpace($logDir) -and -not (Test-Path -LiteralPath $logDir -PathType Container)) {
                 $null = New-Item -Path $logDir -ItemType Directory -Force -Confirm:$false
             }
 
-            if (Test-Path -LiteralPath $script:ResolvedLogPath -PathType Leaf) {
-                $logFileInfo = Get-Item -LiteralPath $script:ResolvedLogPath
+            if (Test-Path -LiteralPath $activeLogPath -PathType Leaf) {
+                $logFileInfo = Get-Item -LiteralPath $activeLogPath
                 if ($logFileInfo.Length -ge $script:MaxLogSizeBytes) {
-                    $rotatedLogPath = '{0}.old' -f $script:ResolvedLogPath
-                    Move-Item -LiteralPath $script:ResolvedLogPath -Destination $rotatedLogPath -Force -Confirm:$false
+                    $rotatedLogPath = '{0}.old' -f $activeLogPath
+                    Move-Item -LiteralPath $activeLogPath -Destination $rotatedLogPath -Force -Confirm:$false
                 }
             }
 
-            Add-Content -LiteralPath $script:ResolvedLogPath -Value $formattedLine -Encoding UTF8 -Confirm:$false
+            Add-Content -LiteralPath $activeLogPath -Value $formattedLine -Encoding UTF8 -Confirm:$false
         }
         catch {
-            [Console]::Error.WriteLine(('Не удалось записать сообщение в лог-файл "{0}": {1}' -f $script:ResolvedLogPath, $_.Exception.Message))
+            [Console]::Error.WriteLine(('Не удалось записать сообщение в лог-файл "{0}": {1}' -f $activeLogPath, $_.Exception.Message))
         }
     }
 }
@@ -871,10 +1100,56 @@ if ($Help.IsPresent -or $SourcePath -in @('--help', '-h', '/?', '/help')) {
     exit 0
 }
 
+# 0.0. Валидация параметров логирования (-LogSplit, -LogMode, -LogRetentionDays)
+$resolvedLogSplit = Resolve-LogSplitMode -InputMode $LogSplit
+if ([string]::IsNullOrWhiteSpace($resolvedLogSplit)) {
+    Write-Log -Level 'ERROR' -Message ('Указан неподдерживаемый режим разделения логов (-LogSplit): "{0}".' -f $LogSplit)
+    [Console]::Error.WriteLine('[ПОДСКАЗКА] Допустимые значения параметра -LogSplit:')
+    [Console]::Error.WriteLine('  - None : писать в один лог-файл (по умолчанию)')
+    [Console]::Error.WriteLine('  - Day  : делить лог по дням (name_yyyy-MM-dd.log)')
+    [Console]::Error.WriteLine('  - Hour : делить лог по часам (name_yyyy-MM-dd_HH.log)')
+    [Console]::Error.WriteLine('Пример исправления:')
+    [Console]::Error.WriteLine('  .\Archive-FilesTo7z.ps1 -SourcePath "C:\Data\Exports" -LogPath "C:\Logs\archive.log" -LogSplit Day')
+    [Console]::Error.WriteLine('Для просмотра полной справки запустите: .\Archive-FilesTo7z.ps1 -Help')
+    exit 6
+}
+$script:ResolvedLogSplit = $resolvedLogSplit
+
+$resolvedLogMode = Resolve-LogWriteMode -InputMode $LogMode
+if ([string]::IsNullOrWhiteSpace($resolvedLogMode)) {
+    Write-Log -Level 'ERROR' -Message ('Указан неподдерживаемый режим записи в лог (-LogMode): "{0}".' -f $LogMode)
+    [Console]::Error.WriteLine('[ПОДСКАЗКА] Допустимые значения параметра -LogMode:')
+    [Console]::Error.WriteLine('  - Append    : дописывать в существующий лог-файл (по умолчанию)')
+    [Console]::Error.WriteLine('  - Overwrite : очистить лог-файл при запуске и записать заново')
+    [Console]::Error.WriteLine('Пример исправления:')
+    [Console]::Error.WriteLine('  .\Archive-FilesTo7z.ps1 -SourcePath "C:\Data\Exports" -LogPath "C:\Logs\archive.log" -LogMode Overwrite')
+    [Console]::Error.WriteLine('Для просмотра полной справки запустите: .\Archive-FilesTo7z.ps1 -Help')
+    exit 6
+}
+$script:ResolvedLogMode = $resolvedLogMode
+
+$retentionExplicitlyProvided = $PSBoundParameters.ContainsKey('LogRetentionDays') -and ($null -ne $LogRetentionDays) -and (-not [string]::IsNullOrWhiteSpace([string]$LogRetentionDays))
+if ($retentionExplicitlyProvided) {
+    $parsedRetention = 0
+    $rawRetentionStr = ([string]$LogRetentionDays).Trim()
+    if (-not [int]::TryParse($rawRetentionStr, [ref]$parsedRetention) -or $parsedRetention -lt 0) {
+        Write-Log -Level 'ERROR' -Message ('Недопустимое значение параметра -LogRetentionDays: "{0}". Ожидается целое число >= 0.' -f $rawRetentionStr)
+        [Console]::Error.WriteLine('[ПОДСКАЗКА] Укажите количество дней хранения логов (например: 7, 14, 30) или 0 для отключения удаления.')
+        [Console]::Error.WriteLine('Пример исправления:')
+        [Console]::Error.WriteLine('  .\Archive-FilesTo7z.ps1 -SourcePath "C:\Data\Exports" -LogPath "C:\Logs\archive.log" -LogSplit Day -LogRetentionDays 14')
+        [Console]::Error.WriteLine('Для просмотра полной справки запустите: .\Archive-FilesTo7z.ps1 -Help')
+        exit 6
+    }
+    $script:EffectiveLogRetentionDays = $parsedRetention
+}
+
 $script:ResolvedLogPath = $null
 if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
     $script:ResolvedLogPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LogPath)
 }
+
+$logOptionsUsed = ($script:ResolvedLogSplit -ne 'None') -or ($script:ResolvedLogMode -ne 'Append') -or ($script:EffectiveLogRetentionDays -gt 0)
+Initialize-FileLogging -LogOptionsExplicitlyUsed $logOptionsUsed
 
 # 0. Проверка обязательного параметра -SourcePath
 if ([string]::IsNullOrWhiteSpace($SourcePath)) {

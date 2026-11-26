@@ -11,6 +11,7 @@ description: >-
 - Avoid PowerShell 7-only operators (`??`, `?.`, ternary `?:`, pipeline chain `&&` / `||`) unless the script explicitly targets PS 7+.
 - Use `[System.IO.FileShare]::ReadWrite` when reading files that may be locked by running Windows services.
 - For UTF-8 log output compatible across PS 5.1 and PS 7+, use `Add-Content -Encoding UTF8` or `[System.IO.File]::AppendAllText`.
+- In `Write-Log`, write console output with `[Console]::Out.WriteLine` / `[Console]::Error.WriteLine` (instead of `Write-Output`) so log lines never pollute function return pipelines, and support the project logging flags (`-LogPath`, `-LogSplit None|Day|Hour`, `-LogMode Append|Overwrite`, `-LogRetentionDays`).
 
 ## 2. Mandatory Structure
 1. `[CmdletBinding(SupportsShouldProcess = $true)]` and `param()` block with `[ValidateNotNullOrEmpty()]`.

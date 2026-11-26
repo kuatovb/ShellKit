@@ -1,5 +1,7 @@
 # Generated test outputs and temporary files
 tests/test_output/
+tests/test_folders_output/
+tests/test_search_output/
 *.log
 *.tmp
 *.bak

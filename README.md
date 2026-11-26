@@ -23,6 +23,8 @@ ShellKit/
 ├── README.md                       # Общее описание и инструкции проекта
 ├── docs/
 │   ├── Archive-FilesTo7z.md        # Полное руководство по скрипту Archive-FilesTo7z.ps1
+│   ├── Archive-FoldersTo7z.md      # Полное руководство по скрипту Archive-FoldersTo7z.ps1
+│   ├── Search-TextInFiles.md       # Полное руководство по скрипту Search-TextInFiles.ps1
 │   ├── architecture.md             # Архитектура и принципы организации
 │   ├── development-standards.md    # Стандарты кодирования, логирования и безопасности
 │   └── skills.md                   # Реестр установленных проектных AI Skills
@@ -56,17 +58,29 @@ ShellKit/
 
 ### PowerShell (Windows)
 ```powershell
-# Обычная архивация (как есть, один архив за текущую дату)
+# Архивация файлов (один архив за текущую дату)
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\dev\ShellKit\windows\powershell\Archive-FilesTo7z.ps1" -SourcePath "C:\Data\Export" -FileFilter "xml" -DestinationDir "C:\Backups\Xml" -CompressionLevel 9
 
-# Сортировка по месяцам + подпапки по дням внутри архива + доп. имя и формат даты
+# Сортировка файлов по месяцам + подпапки по дням внутри архива + доп. имя и формат даты
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\dev\ShellKit\windows\powershell\Archive-FilesTo7z.ps1" -SourcePath "C:\Data\Export" -FileFilter "xml" -DestinationDir "C:\Backups\Xml" -SortBy Month -FolderSortBy Day -ArchiveName "export" -DateFormat "yyyy-MM"
+
+# Архивация папки (имя архива по умолчанию = имя папки)
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\dev\ShellKit\windows\powershell\Archive-FoldersTo7z.ps1" -SourcePath "C:\Projects\SiteA" -DestinationDir "D:\Backups"
+
+# Архивация папки с сортировкой в подпапку по текущей дате (или -DateAsName для имени архива как дата)
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\dev\ShellKit\windows\powershell\Archive-FoldersTo7z.ps1" -SourcePath "C:\Projects\SiteA" -DestinationDir "D:\Backups" -SortByDate
+
+# Поиск значения (подстроки, включая слитные слова) в файлах указанной папки
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\dev\ShellKit\windows\powershell\Search-TextInFiles.ps1" -Path "C:\Data\Docs" -Query "Андрей"
 ```
 
 ### BAT / CMD (Windows)
 ```cmd
 cmd.exe /c "C:\dev\ShellKit\windows\batch\Archive-FilesTo7z.bat" "C:\Data\Export" "C:\Backups\Xml" "xml" 9
 cmd.exe /c "C:\dev\ShellKit\windows\batch\Archive-FilesTo7z.bat" "C:\Data\Export" "C:\Backups\Xml" "xml" --sort month --folder-sort day --name "export" --date-format "yyyy-MM"
+cmd.exe /c "C:\dev\ShellKit\windows\batch\Archive-FoldersTo7z.bat" "C:\Projects\SiteA" "D:\Backups" --sort-by-date
+cmd.exe /c "C:\dev\ShellKit\windows\batch\Archive-FoldersTo7z.bat" "C:\Projects\SiteA" "D:\Backups" --date-as-name
+cmd.exe /c "C:\dev\ShellKit\windows\batch\Search-TextInFiles.bat" "C:\Data\Docs" "Андрей"
 ```
 
 ### Bash (Linux)
@@ -97,9 +111,11 @@ chmod +x ./linux/bash/<script_name>.sh
    ```
 
 ### BAT / CMD
-1. **Запуск тестового набора через CMD:**
+1. **Запуск тестовых наборов через CMD:**
    ```cmd
    cmd.exe /c "C:\dev\ShellKit\tests\Test-ArchiveFilesTo7z.bat"
+   cmd.exe /c "C:\dev\ShellKit\tests\Test-ArchiveFoldersTo7z.bat"
+   cmd.exe /c "C:\dev\ShellKit\tests\Test-SearchTextInFiles.bat"
    ```
 
 ### Linux / Bash

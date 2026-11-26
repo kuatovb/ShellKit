@@ -401,6 +401,67 @@ if "!RC!"=="0" if exist "%DEL_OUT%\2025-11-10.7z" if exist "%DEL_OUT%\2026-01-15
     set /a FAIL_COUNT+=1
 )
 
+REM ----------------------------------------------------------------------------
+REM Step 20. Test logging options: --log-split day/hour, --log-mode overwrite,
+REM          --log-retention (deletes only expired matching logs) and invalid args
+REM ----------------------------------------------------------------------------
+echo.
+echo [STEP 20] Testing log split [Day/Hour], Append/Overwrite mode, Retention cleanup, and validation...
+set "LOG_TEST_DIR=%TEST_WORK_DIR%\log_tests"
+mkdir "%LOG_TEST_DIR%" 2>nul
+for /f %%D in ('powershell.exe -NoProfile -Command "(Get-Date).ToString('yyyy-MM-dd')"') do set "TODAY_LOG_DAY=%%D"
+for /f %%H in ('powershell.exe -NoProfile -Command "(Get-Date).ToString('yyyy-MM-dd_HH')"') do set "TODAY_LOG_HOUR=%%H"
+
+powershell.exe -NoProfile -Command "Set-Content -LiteralPath '%LOG_TEST_DIR%\files_2025-01-01.log' -Value 'old day log'; (Get-Item '%LOG_TEST_DIR%\files_2025-01-01.log').LastWriteTime = (Get-Date).AddDays(-30); Set-Content -LiteralPath '%LOG_TEST_DIR%\files_2026-11-25.log' -Value 'recent log'; (Get-Item '%LOG_TEST_DIR%\files_2026-11-25.log').LastWriteTime = (Get-Date).AddDays(-1); Set-Content -LiteralPath '%LOG_TEST_DIR%\other_app.log' -Value 'keep me'; (Get-Item '%LOG_TEST_DIR%\other_app.log').LastWriteTime = (Get-Date).AddDays(-60)"
+
+call "%BAT_WRAPPER%" "%SRC_DIR%" "%SORT_OUT_DIR%\log_day" "xml" --log "%LOG_TEST_DIR%\files.log" --log-split day --log-retention 7
+set "FLRC1=!ERRORLEVEL!"
+
+call "%BAT_WRAPPER%" "%SRC_DIR%" "%SORT_OUT_DIR%\log_hour" "xml" --log "%LOG_TEST_DIR%\files.log" --log-split hour
+set "FLRC2=!ERRORLEVEL!"
+
+echo SENTINEL_FILES_OLD > "%LOG_TEST_DIR%\files_mode.log"
+call "%BAT_WRAPPER%" "%SRC_DIR%" "%SORT_OUT_DIR%\log_append" "xml" --log "%LOG_TEST_DIR%\files_mode.log" --log-mode append
+set "FLRC3=!ERRORLEVEL!"
+findstr /C:"SENTINEL_FILES_OLD" "%LOG_TEST_DIR%\files_mode.log" >nul
+set "F_APPEND_OK=!ERRORLEVEL!"
+
+call "%BAT_WRAPPER%" "%SRC_DIR%" "%SORT_OUT_DIR%\log_overwrite" "xml" --log "%LOG_TEST_DIR%\files_mode.log" --log-overwrite
+set "FLRC4=!ERRORLEVEL!"
+findstr /C:"SENTINEL_FILES_OLD" "%LOG_TEST_DIR%\files_mode.log" >nul
+set "F_OVERWRITE_GONE=!ERRORLEVEL!"
+
+call "%BAT_WRAPPER%" "%SRC_DIR%" "%SORT_OUT_DIR%\log_neg" "xml" --log "%LOG_TEST_DIR%\files.log" --log-split week
+set "FLNEG1=!ERRORLEVEL!"
+call "%BAT_WRAPPER%" "%SRC_DIR%" "%SORT_OUT_DIR%\log_neg" "xml" --log "%LOG_TEST_DIR%\files.log" --log-mode wipe
+set "FLNEG2=!ERRORLEVEL!"
+call "%BAT_WRAPPER%" "%SRC_DIR%" "%SORT_OUT_DIR%\log_neg" "xml" --log "%LOG_TEST_DIR%\files.log" --log-retention -3
+set "FLNEG3=!ERRORLEVEL!"
+
+set "FLOG_OK=1"
+if not "!FLRC1!"=="0" set "FLOG_OK=0"
+if not "!FLRC2!"=="0" set "FLOG_OK=0"
+if not "!FLRC3!"=="0" set "FLOG_OK=0"
+if not "!FLRC4!"=="0" set "FLOG_OK=0"
+if not exist "%LOG_TEST_DIR%\files_!TODAY_LOG_DAY!.log" set "FLOG_OK=0"
+if not exist "%LOG_TEST_DIR%\files_!TODAY_LOG_HOUR!.log" set "FLOG_OK=0"
+if exist "%LOG_TEST_DIR%\files_2025-01-01.log" set "FLOG_OK=0"
+if not exist "%LOG_TEST_DIR%\files_2026-11-25.log" set "FLOG_OK=0"
+if not exist "%LOG_TEST_DIR%\other_app.log" set "FLOG_OK=0"
+if not "!F_APPEND_OK!"=="0" set "FLOG_OK=0"
+if "!F_OVERWRITE_GONE!"=="0" set "FLOG_OK=0"
+if not "!FLNEG1!"=="6" set "FLOG_OK=0"
+if not "!FLNEG2!"=="6" set "FLOG_OK=0"
+if not "!FLNEG3!"=="6" set "FLOG_OK=0"
+
+if "!FLOG_OK!"=="1" (
+    echo [PASS] Log split [Day/Hour], Append/Overwrite, Retention [7d], and invalid log arg checks all passed
+    set /a PASS_COUNT+=1
+) else (
+    echo [FAIL] Log options test failed [FLRC=!FLRC1!,!FLRC2!,!FLRC3!,!FLRC4! APPEND=!F_APPEND_OK! OW_GONE=!F_OVERWRITE_GONE! FLNEG=!FLNEG1!,!FLNEG2!,!FLNEG3!]
+    set /a FAIL_COUNT+=1
+)
+
 echo.
 echo ======================================================================
 echo [TEST SUMMARY] Passed: !PASS_COUNT! ^| Failed: !FAIL_COUNT!

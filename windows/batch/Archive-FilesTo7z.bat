@@ -26,6 +26,11 @@ REM   --sort / --sort-by / -SortBy <value>
 REM   --folder-sort / --inside-sort / -FolderSortBy <value>
 REM   --name / --archive-name / -ArchiveName <value>
 REM   --date-format / -DateFormat <value>
+REM   --log / -LogPath <value>
+REM   --log-split / --log-period / -LogSplit <None|Day|Hour>
+REM   --log-mode / -LogMode <Append|Overwrite>
+REM   --log-overwrite / --log-clear
+REM   --log-retention / --log-retention-days / -LogRetentionDays <N>
 REM   --force | --update | --whatif | --delete | --remove-source |
 REM   --force-delete | --update-delete
 REM Exit Codes:
@@ -56,6 +61,9 @@ set "DEST_DIR="
 set "FILE_FILTER="
 set "COMP_LEVEL="
 set "LOG_PATH="
+set "LOG_SPLIT="
+set "LOG_MODE="
+set "LOG_RETENTION="
 set "ARCHIVE_TYPE="
 set "SORT_BY="
 set "ARCHIVE_NAME="
@@ -89,8 +97,23 @@ if /I "%CUR_ARG%"=="--name"         goto :opt_name
 if /I "%CUR_ARG%"=="--archive-name" goto :opt_name
 if /I "%CUR_ARG%"=="-ArchiveName"   goto :opt_name
 
-if /I "%CUR_ARG%"=="--date-format"  goto :opt_date_format
-if /I "%CUR_ARG%"=="-DateFormat"    goto :opt_date_format
+if /I "%CUR_ARG%"=="--date-format"        goto :opt_date_format
+if /I "%CUR_ARG%"=="-DateFormat"          goto :opt_date_format
+
+if /I "%CUR_ARG%"=="--log"                goto :opt_log
+if /I "%CUR_ARG%"=="-LogPath"             goto :opt_log
+
+if /I "%CUR_ARG%"=="--log-split"          goto :opt_log_split
+if /I "%CUR_ARG%"=="--log-period"         goto :opt_log_split
+if /I "%CUR_ARG%"=="-LogSplit"            goto :opt_log_split
+
+if /I "%CUR_ARG%"=="--log-mode"           goto :opt_log_mode
+if /I "%CUR_ARG%"=="-LogMode"             goto :opt_log_mode
+
+if /I "%CUR_ARG%"=="--log-retention"      goto :opt_log_retention
+if /I "%CUR_ARG%"=="--log-retention-days" goto :opt_log_retention
+if /I "%CUR_ARG%"=="--log-keep-days"      goto :opt_log_retention
+if /I "%CUR_ARG%"=="-LogRetentionDays"    goto :opt_log_retention
 
 REM Mode / switch flags (also preserve positional slots 5 and 8 when passed there)
 set "IS_MODE_FLAG=0"
@@ -107,6 +130,8 @@ if /I "%CUR_ARG%"=="-DeleteSource"   ( set "EXTRA_ARGS=!EXTRA_ARGS! -RemoveSourc
 if /I "%CUR_ARG%"=="--force-delete"  ( set "EXTRA_ARGS=!EXTRA_ARGS! -Force -RemoveSource" & set "IS_MODE_FLAG=1" )
 if /I "%CUR_ARG%"=="--update-delete" ( set "EXTRA_ARGS=!EXTRA_ARGS! -Update -RemoveSource" & set "IS_MODE_FLAG=1" )
 if /I "%CUR_ARG%"=="--keep"          ( set "IS_MODE_FLAG=1" )
+if /I "%CUR_ARG%"=="--log-overwrite" ( set "LOG_MODE=Overwrite" & set "IS_MODE_FLAG=1" )
+if /I "%CUR_ARG%"=="--log-clear"     ( set "LOG_MODE=Overwrite" & set "IS_MODE_FLAG=1" )
 
 if "!IS_MODE_FLAG!"=="1" (
     if "!POS_IDX!"=="4" set /a POS_IDX+=1
@@ -173,6 +198,46 @@ shift
 shift
 goto :parse_loop
 
+:opt_log
+if ""%2""=="""" (
+    echo [ERROR] Option %CUR_ARG% requires a value [log file path]. >&2
+    endlocal & exit /b 6
+)
+set "LOG_PATH=%~2"
+shift
+shift
+goto :parse_loop
+
+:opt_log_split
+if ""%2""=="""" (
+    echo [ERROR] Option %CUR_ARG% requires a value [None, Day, Hour]. >&2
+    endlocal & exit /b 6
+)
+set "LOG_SPLIT=%~2"
+shift
+shift
+goto :parse_loop
+
+:opt_log_mode
+if ""%2""=="""" (
+    echo [ERROR] Option %CUR_ARG% requires a value [Append, Overwrite]. >&2
+    endlocal & exit /b 6
+)
+set "LOG_MODE=%~2"
+shift
+shift
+goto :parse_loop
+
+:opt_log_retention
+if ""%2""=="""" (
+    echo [ERROR] Option %CUR_ARG% requires a value [days, e.g. 7 or 30]. >&2
+    endlocal & exit /b 6
+)
+set "LOG_RETENTION=%~2"
+shift
+shift
+goto :parse_loop
+
 :show_help
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%PS_SCRIPT%" -Help
 endlocal & exit /b 0
@@ -185,6 +250,9 @@ set "OPT_ARGS="
 if not "%DEST_DIR%"==""       set "OPT_ARGS=%OPT_ARGS% -DestinationDir "%DEST_DIR%""
 if not "%COMP_LEVEL%"==""     set "OPT_ARGS=%OPT_ARGS% -CompressionLevel %COMP_LEVEL%"
 if not "%LOG_PATH%"==""       set "OPT_ARGS=%OPT_ARGS% -LogPath "%LOG_PATH%""
+if not "%LOG_SPLIT%"==""      set "OPT_ARGS=%OPT_ARGS% -LogSplit "%LOG_SPLIT%""
+if not "%LOG_MODE%"==""       set "OPT_ARGS=%OPT_ARGS% -LogMode "%LOG_MODE%""
+if not "%LOG_RETENTION%"==""  set "OPT_ARGS=%OPT_ARGS% -LogRetentionDays %LOG_RETENTION%"
 if not "%SORT_BY%"==""        set "OPT_ARGS=%OPT_ARGS% -SortBy "%SORT_BY%""
 if not "%FOLDER_SORT_BY%"=="" set "OPT_ARGS=%OPT_ARGS% -FolderSortBy "%FOLDER_SORT_BY%""
 if not "%ARCHIVE_NAME%"==""   set "OPT_ARGS=%OPT_ARGS% -ArchiveName "%ARCHIVE_NAME%""

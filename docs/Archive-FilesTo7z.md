@@ -90,7 +90,10 @@
 | `-RemoveSource` | `-DeleteSource`, `-DeleteAfterArchive`, `-Move` | `switch` | Нет | `False` *(не удалять)* | Удалить исходные файлы после успешного создания и проверки целостности архива. |
 | `-Force` | — | `switch` | Нет | `False` | Перезаписать существующий архив (с сохранением копии `_prev_`). |
 | `-Update` | — | `switch` | Нет | `False` | Дополнить/обновить уже существующий архив новыми файлами. |
-| `-LogPath` | — | `string` | Нет | — | Путь к лог-файлу (UTF-8, авторотация при 5 МБ). |
+| `-LogPath` | — | `string` | Нет | — | Путь к лог-файлу (UTF-8, авторотация по размеру при 5 МБ). |
+| `-LogSplit` | `-LogPeriod`, `-LogInterval`, `-LogRotation` | `string` | Нет | `None` | Деление лог-файлов по времени: `None` (один файл), `Day` (`name_yyyy-MM-dd.log`), `Hour` (`name_yyyy-MM-dd_HH.log`). |
+| `-LogMode` | `-LogWriteMode` | `string` | Нет | `Append` | Режим записи при запуске: `Append` (дописывать) или `Overwrite` (очистить файл и записать заново). |
+| `-LogRetentionDays` | `-LogMaxAgeDays`, `-LogKeepDays`, `-KeepLogDays` | `int` (`>= 0`) | Нет | `0` *(выкл.)* | Удалять старые лог-файлы этой задачи (дневные, часовые и `.old`) старше `N` дней. Чужие файлы в папке не затрагиваются. |
 | `-SevenZipPath` | — | `string` | Нет | Автопоиск | Явный путь к исполняемому файлу `7z.exe`. |
 | `-RetryCount` | — | `int` (`1..20`) | Нет | `3` | Число попыток чтения файла, если он занят другим процессом. |
 | `-RetryDelayMs` | — | `int` (`100..10000`) | Нет | `500` | Пауза между попытками чтения занятого файла (в мс). |
@@ -167,6 +170,10 @@ cmd.exe /c "C:\dev\ShellKit\windows\batch\Archive-FilesTo7z.bat" --help
 - `--folder-sort <none|day|month|year|month-day|year-month|year-month-day>` *(алиасы: `--inside-sort`, `-FolderSortBy`)* — подпапки внутри архива.
 - `--name <префикс>` *(алиасы: `--archive-name`, `-ArchiveName`)* — дополнительное имя архива.
 - `--date-format <формат>` *(алиас: `-DateFormat`)* — пользовательский формат даты.
+- `--log <путь>` *(алиас: `-LogPath`)* — путь к лог-файлу.
+- `--log-split <none|day|hour>` *(алиасы: `--log-period`, `-LogSplit`)* — деление логов по дням или часам.
+- `--log-mode <append|overwrite>` *(алиас: `-LogMode`)* или короткий ключ `--log-overwrite` (`--log-clear`) — дописывать или перезаписывать лог при запуске.
+- `--log-retention <N>` *(алиасы: `--log-retention-days`, `--log-keep-days`, `-LogRetentionDays`)* — удалять старые логи этой задачи старше `N` дней.
 - Режимы: `--force`, `--update`, `--whatif`, `--delete` (`--remove-source`), `--update-delete`, `--force-delete`.
 
 ### 6.3. Позиционный синтаксис `Archive-FilesTo7z.bat`
