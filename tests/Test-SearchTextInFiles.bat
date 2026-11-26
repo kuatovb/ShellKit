@@ -293,6 +293,53 @@ if "!LOG_ALL_OK!"=="1" (
     set /a FAIL_COUNT+=1
 )
 
+REM ----------------------------------------------------------------------------
+REM Step 12. Test searching inside archives (.zip, .7z, .tar.gz, nested zip-in-7z,
+REM          password-protected .7z skip, -Include inside archives, -SkipArchives,
+REM          and archive parameter validation)
+REM ----------------------------------------------------------------------------
+echo.
+echo [STEP 12] Testing search inside archives [.zip, .7z, .tar.gz, nested, encrypted, --skip-archives]...
+set "ARC_DIR=%TEST_WORK_DIR%\archive_tests"
+set "ARC_STAGE=%TEST_WORK_DIR%\archive_stage"
+mkdir "%ARC_DIR%" 2>nul
+mkdir "%ARC_STAGE%\inner" 2>nul
+
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$st = '%ARC_STAGE%'; $ad = '%ARC_DIR%'; $7z = Join-Path $env:ProgramFiles '7-Zip\7z.exe'; $nl = [Environment]::NewLine; $u8 = New-Object System.Text.UTF8Encoding($false); $cp1251 = [System.Text.Encoding]::GetEncoding(1251); $a = (-join [char[]]@(0x0410,0x043D,0x0434,0x0440,0x0435,0x0439)); $concat = $a + (-join [char[]]@(0x0410,0x043D,0x0434,0x0440,0x0435,0x0438,0x0447)); Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.File]::WriteAllText((Join-Path $st 'inner\zip_utf8.txt'), ('ZipHit: ' + $concat + $nl), $u8); [System.IO.File]::WriteAllText((Join-Path $st 'inner\zip_cp1251.log'), ('Win1251Zip: Client' + $a + '99' + $nl), $cp1251); [System.IO.File]::WriteAllText((Join-Path $st 'inner\other.ini'), ('IniLine: ' + $a + $nl), $u8); [System.IO.Compression.ZipFile]::CreateFromDirectory($st, (Join-Path $ad 'native_bundle.zip')); if (Test-Path -LiteralPath $7z) { & $7z a -t7z -y (Join-Path $ad 'docs_bundle.7z') (Join-Path $st 'inner\zip_utf8.txt') | Out-Null; & $7z a -t7z -y (Join-Path $ad 'nested_zip_in_7z.7z') (Join-Path $ad 'native_bundle.zip') | Out-Null; $tarFile = Join-Path $st 'inner_data.tar'; & $7z a -ttar -y $tarFile (Join-Path $st 'inner\zip_utf8.txt') | Out-Null; & $7z a -tgzip -y (Join-Path $ad 'compound.tar.gz') $tarFile | Out-Null; & $7z a -t7z -pSecretPass -mhe=on -y (Join-Path $ad 'encrypted_skip.7z') (Join-Path $st 'inner\zip_utf8.txt') | Out-Null }; exit 0"
+set "ARC_PREP_RC=!ERRORLEVEL!"
+
+REM 12a: Search Cyrillic inside all created archives (.zip, .7z, nested .zip in .7z, .tar.gz) while skipping encrypted .7z
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$q = (-join [char[]]@(0x0410,0x043D,0x0434,0x0440,0x0435,0x0439)); $hits = & '%PS_SCRIPT%' -Path '%ARC_DIR%' -Query $q -Include '*.txt','*.log' -PassThru; if ($LASTEXITCODE -ne 0) { exit 20 }; $hasZip = @($hits | Where-Object { $_.FilePath -like '*archive_tests\native_bundle.zip -> inner\zip_utf8.txt' }).Count; $hasCp1251Zip = @($hits | Where-Object { $_.FilePath -like '*archive_tests\native_bundle.zip -> inner\zip_cp1251.log' }).Count; $hasIni = @($hits | Where-Object { $_.FilePath -like '*other.ini*' }).Count; if ($hasZip -ne 1 -or $hasCp1251Zip -ne 1 -or $hasIni -ne 0) { Write-Error ('Zip filter check failed: zip=' + $hasZip + ' cp1251=' + $hasCp1251Zip + ' ini=' + $hasIni); exit 21 }; $7z = Join-Path $env:ProgramFiles '7-Zip\7z.exe'; if (Test-Path -LiteralPath $7z) { $has7z = @($hits | Where-Object { $_.FilePath -like '*docs_bundle.7z -> *zip_utf8.txt' }).Count; $hasNested = @($hits | Where-Object { $_.FilePath -like '*nested_zip_in_7z.7z -> native_bundle.zip -> inner\zip_utf8.txt' }).Count; $hasTarGz = @($hits | Where-Object { $_.FilePath -like '*compound.tar.gz -> *tar -> *zip_utf8.txt' }).Count; if ($has7z -lt 1 -or $hasNested -lt 1 -or $hasTarGz -lt 1) { Write-Error ('7z/nested/targz check failed: 7z=' + $has7z + ' nested=' + $hasNested + ' targz=' + $hasTarGz); exit 22 } }; exit 0"
+set "ARC_RUN_RC=!ERRORLEVEL!"
+
+REM 12b: --skip-archives returns 0 matches when folder contains only archives
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$q = (-join [char[]]@(0x0410,0x043D,0x0434,0x0440,0x0435,0x0439)); $hits = & '%PS_SCRIPT%' -Path '%ARC_DIR%' -Query $q -SkipArchives -PassThru; if ($LASTEXITCODE -ne 0 -or @($hits).Count -ne 0) { exit 1 }; exit 0"
+set "ARC_SKIP_RC=!ERRORLEVEL!"
+
+REM 12c: Validation checks for invalid archive options (code 6) and missing explicit -SevenZipPath (code 3)
+call "%BAT_WRAPPER%" "%ARC_DIR%" "test" --max-archive-depth 99
+set "ANEG1=!ERRORLEVEL!"
+call "%BAT_WRAPPER%" "%ARC_DIR%" "test" --max-archive-mb -10
+set "ANEG2=!ERRORLEVEL!"
+call "%BAT_WRAPPER%" "%ARC_DIR%" "test" --7z "C:\NonExistent\missing_7z.exe"
+set "ANEG3=!ERRORLEVEL!"
+
+set "ARC_ALL_OK=1"
+if not "!ARC_PREP_RC!"=="0" set "ARC_ALL_OK=0"
+if not "!ARC_RUN_RC!"=="0" set "ARC_ALL_OK=0"
+if not "!ARC_SKIP_RC!"=="0" set "ARC_ALL_OK=0"
+if not "!ANEG1!"=="6" set "ARC_ALL_OK=0"
+if not "!ANEG2!"=="6" set "ARC_ALL_OK=0"
+if not "!ANEG3!"=="3" set "ARC_ALL_OK=0"
+
+if "!ARC_ALL_OK!"=="1" (
+    echo [PASS] Archive search [.zip, .7z, .tar.gz, nested, encrypted skip, -Include, --skip-archives, validation] passed
+    set /a PASS_COUNT+=1
+) else (
+    echo [FAIL] Archive search test failed [PREP=!ARC_PREP_RC! RUN=!ARC_RUN_RC! SKIP=!ARC_SKIP_RC! ANEG=!ANEG1!,!ANEG2!,!ANEG3!]
+    set /a FAIL_COUNT+=1
+)
+
 echo.
 echo ======================================================================
 echo [TEST SUITE SUMMARY] PASSED: !PASS_COUNT!   FAILED: !FAIL_COUNT!

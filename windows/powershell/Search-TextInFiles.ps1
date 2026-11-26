@@ -1,22 +1,31 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Выполняет поиск указанного текстового значения (подстроки или регулярного выражения) в файлах указанной папки и выводит полный путь к файлу и точные места совпадений (номер строки, позиции символов и фрагмент строки).
+    Выполняет поиск указанного текстового значения (подстроки или регулярного выражения) в файлах и внутри архивов указанной папки, выводя полный путь к файлу (или архиву и внутреннему файлу) и точные места совпадений (номер строки, позиции символов и фрагмент строки).
 
 .DESCRIPTION
     Название:           Search-TextInFiles.ps1
-    Назначение:         Надёжный и безопасный поисковик текста внутри файлов на Windows.
+    Назначение:         Надёжный и безопасный поисковик текста внутри файлов и архивов на Windows.
                         По умолчанию ищет указанное значение как подстроку (не только целые слова)
                         без учёта регистра, поэтому поиск «Андрей» находит также слитные строки
                         вроде «АндрейАндреич», «КлиентАндрей123», «андрей_иванов».
+                        При обнаружении поддерживаемого архива автоматически заглядывает внутрь него
+                        (включая вложенные архивы, такие как .tar.gz, .tar.bz2, .tar.xz или архивы
+                        внутри архивов, до глубины -MaxArchiveDepth; отключается ключом -SkipArchives).
                         Для каждого совпадения выводит:
-                          - полный путь к файлу;
+                          - полный путь к файлу (для файла внутри архива — "<ПолныйПутьКАрхиву> -> <ПутьВнутриАрхива>");
                           - номер строки (1-based) и точные позиции (столбцы) всех вхождений в строке;
                           - содержимое строки (с безопасным усечением вокруг совпадения для очень длинных строк)
                             и при необходимости соседние строки контекста (-ContextLines).
                         Поддерживает:
                           - рекурсивный поиск по всем подпапкам (или только в корне через -NoRecurse);
-                          - фильтрацию файлов по маскам и расширениям (-Include) и исключение файлов/папок (-Exclude);
+                          - поиск внутри архивов:
+                              * .zip — встроенными средствами .NET (без внешних зависимостей и без распаковки на диск);
+                              * .7z, .rar, .tar, .gz, .tgz, .bz2, .tbz2, .xz, .txz, .wim, .cab — через 7-Zip (7z.exe)
+                                с безопасной временной распаковкой, защитой от zip-бомб (-MaxArchiveExtractMB),
+                                безопасным пропуском зашифрованных архивов (без зависания на вводе пароля) и автоочисткой;
+                          - фильтрацию файлов по маскам и расширениям (-Include) и исключение файлов/папок (-Exclude),
+                            включая применение фильтров к файлам внутри архивов;
                           - автоопределение кодировки (-Encoding Auto: UTF-8 с/без BOM, UTF-16 LE/BE, UTF-32, Windows-1251)
                             и явный выбор кодировки (UTF8, Windows1251, OEM866, Unicode, BigEndianUnicode, ASCII);
                           - безопасное потоковое чтение заблокированных файлов (FileShare.ReadWrite | Delete)
@@ -31,16 +40,19 @@
                             -LogMode Append|Overwrite, -LogRetentionDays) и встроенную справку (-Help).
     Поддерживаемая ОС:  Windows 10 / 11, Windows Server 2016 / 2019 / 2022 / 2025
                         (Windows PowerShell 5.1 и PowerShell 7+).
-    Требования:         Внешних зависимостей нет (используются только штатные средства .NET и PowerShell).
-    Необходимые права:  Права на чтение проверяемых каталогов и файлов (и на запись, если указаны -OutputPath или -LogPath).
+    Требования:         Для обычных файлов и архивов .zip внешних зависимостей нет.
+                        Для поиска внутри архивов .7z, .rar, .tar, .gz, .bz2, .xz, .wim, .cab требуется 7-Zip (7z.exe).
+    Необходимые права:  Права на чтение проверяемых каталогов и файлов; права на запись во временный каталог (%TEMP%)
+                        при проверке не-ZIP архивов через 7z.exe, а также в целевые папки при -OutputPath / -LogPath.
 
     Коды завершения:
       0 — Поиск выполнен успешно (или выведена справка -Help / выполнен режим -WhatIf).
       1 — Критическая ошибка чтения/записи отчёта или совпадения не найдены при активном флаге -FailOnNoMatch.
       2 — Не указан или не найден путь -Path, либо не указано искомое значение -Query.
+      3 — Явно указанный в -SevenZipPath исполняемый файл 7z.exe не найден.
       4 — Целевой файл отчёта -OutputPath уже существует, а ключ -Force не указан.
       5 — Параллельная запись в тот же файл -OutputPath заблокирована мьютексом.
-      6 — Недопустимое значение параметра (кодировка, формат отчёта, регулярное выражение, параметры логирования и т.д.).
+      6 — Недопустимое значение параметра (кодировка, формат отчёта, глубина/размер архивов, regex, параметры логирования и т.д.).
 
 .EXAMPLE
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Search-TextInFiles.ps1" -Help
@@ -50,17 +62,17 @@
 .EXAMPLE
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Search-TextInFiles.ps1" -Path "C:\Data\Docs" -Query "Андрей"
 
-    Рекурсивно ищет подстроку «Андрей» (без учёта регистра, включая слитные слова «АндрейАндреич») во всех текстовых файлах папки C:\Data\Docs.
+    Рекурсивно ищет подстроку «Андрей» (включая «АндрейАндреич») во всех текстовых файлах и внутри поддерживаемых архивов в C:\Data\Docs.
 
 .EXAMPLE
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Search-TextInFiles.ps1" -Path "C:\Logs" -Query "ERROR_TIMEOUT" -Include "*.log","*.txt" -Exclude "archive","*.bak" -ContextLines 1
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Search-TextInFiles.ps1" -Path "C:\Backups" -Query "Андрей" -Include "*.txt","*.log","*.xml"
 
-    Ищет «ERROR_TIMEOUT» только в файлах .log и .txt, пропуская папку archive и файлы .bak, с выводом 1 строки контекста до и после совпадения.
+    Ищет «Андрей» в файлах .txt, .log, .xml как напрямую в папке C:\Backups, так и внутри найденных архивов (.zip, .7z, .tar.gz и др.).
 
 .EXAMPLE
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Search-TextInFiles.ps1" -Path "C:\Projects\App" -Query "Андрей" -OutputPath "C:\Reports\found.csv" -OutputFormat CSV -Force
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Search-TextInFiles.ps1" -Path "C:\Data" -Query "ERROR_TIMEOUT" -SkipArchives -Exclude "backup","*.bak"
 
-    Находит все вхождения «Андрей» и сохраняет подробный отчёт в CSV-файл.
+    Ищет только в обычных файлах, пропуская архивы, папку backup и файлы .bak.
 #>
 
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Low')]
@@ -69,7 +81,7 @@ param(
     [Alias('h', '?', 'Usage')]
     [switch]$Help,
 
-    [Parameter(Mandatory = $false, Position = 0, HelpMessage = 'Путь к папке (или список путей к папкам/файлам), в которой выполняется поиск.')]
+    [Parameter(Mandatory = $false, Position = 0, HelpMessage = 'Путь к папке (или список путей к папкам/файлам/архивам), в которой выполняется поиск.')]
     [Alias('SearchPath', 'SourcePath', 'FolderPath', 'Dir')]
     [string[]]$Path,
 
@@ -108,7 +120,21 @@ param(
     [Parameter(Mandatory = $false, HelpMessage = 'Включить проверку бинарных файлов (по умолчанию бинарные файлы с нулевыми байтами пропускаются).')]
     [switch]$IncludeBinary,
 
-    [Parameter(Mandatory = $false, HelpMessage = 'Максимальный размер проверяемого файла в МБ (0 — без ограничения). По умолчанию: 100.')]
+    [Parameter(Mandatory = $false, HelpMessage = 'Не искать внутри архивов (.zip, .7z, .tar, .gz, .rar и др.). По умолчанию поиск внутри архивов включён.')]
+    [Alias('NoArchives')]
+    [switch]$SkipArchives,
+
+    [Parameter(Mandatory = $false, HelpMessage = 'Максимальная глубина вложенных архивов (1..10; по умолчанию 3 — поддерживает .tar.gz и архивы в архивах).')]
+    [object]$MaxArchiveDepth = 3,
+
+    [Parameter(Mandatory = $false, HelpMessage = 'Максимальный распакованный размер одного архива в МБ для защиты от zip-бомб (0 — без лимита). По умолчанию: 512.')]
+    [Alias('MaxArchiveMB')]
+    [object]$MaxArchiveExtractMB = 512,
+
+    [Parameter(Mandatory = $false, HelpMessage = 'Явный путь к исполняемому файлу 7z.exe (для поиска внутри .7z, .rar, .tar, .gz, .bz2, .xz, .wim, .cab).')]
+    [string]$SevenZipPath,
+
+    [Parameter(Mandatory = $false, HelpMessage = 'Максимальный размер одного проверяемого файла в МБ (0 — без ограничения). По умолчанию: 100.')]
     [object]$MaxFileSizeMB = 100,
 
     [Parameter(Mandatory = $false, HelpMessage = 'Количество соседних строк контекста до и после найденной строки (0..20). По умолчанию: 0.')]
@@ -122,7 +148,7 @@ param(
     [Parameter(Mandatory = $false, HelpMessage = 'Максимальная длина отображаемого фрагмента строки в консоли/текстовом отчёте (0 — без обрезки). По умолчанию: 300.')]
     [object]$MaxLinePreview = 300,
 
-    [Parameter(Mandatory = $false, HelpMessage = 'Выводить только полные пути файлов с совпадениями без деталей по строкам.')]
+    [Parameter(Mandatory = $false, HelpMessage = 'Выводить только полные пути файлов/архивов с совпадениями без деталей по строкам.')]
     [Alias('ListFiles')]
     [switch]$FilesOnly,
 
@@ -150,7 +176,7 @@ param(
     [Alias('LogPeriod', 'LogInterval', 'LogRotation')]
     [string]$LogSplit = 'None',
 
-    [Parameter(Mandatory = $false, HelpMessage = 'Режим записи в лог при запуске: Append (по умолчанию — дописывать) или Overwrite (очистить и записать заново).')]
+    [Parameter(Mandatory = $false, HelpMessage = 'Режим записи в лог при старте: Append (по умолчанию — дописывать) или Overwrite (очистить и записать заново).')]
     [Alias('LogWriteMode')]
     [string]$LogMode = 'Append',
 
@@ -161,6 +187,15 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# Подключаем сборки .NET для встроенного чтения ZIP-архивов
+try {
+    Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+}
+catch {
+    Write-Verbose -Message ('Предупреждение при загрузке System.IO.Compression: {0}' -f $_.Exception.Message)
+}
 
 # Регистрация кодовых страниц Windows-1251 / OEM866 для PowerShell 7+ (.NET Core / .NET 5+)
 try {
@@ -173,7 +208,6 @@ try {
     }
 }
 catch {
-    # В Windows PowerShell 5.1 провайдер не требуется — кодовые страницы встроены в .NET Framework
     Write-Verbose -Message ('Регистрация CodePagesEncodingProvider пропущена: {0}' -f $_.Exception.Message)
 }
 
@@ -183,30 +217,52 @@ $script:ResolvedLogPath = $null
 $script:ResolvedLogSplit = 'None'
 $script:ResolvedLogMode = 'Append'
 $script:EffectiveLogRetentionDays = 0
+$script:ArchiveTempRoot = $null
+
+$script:SupportedArchiveExtensions = @(
+    '.zip',
+    '.7z',
+    '.rar',
+    '.tar',
+    '.gz',
+    '.tgz',
+    '.bz2',
+    '.tbz2',
+    '.xz',
+    '.txz',
+    '.wim',
+    '.cab'
+)
 
 function Show-ConsoleHelp {
     $helpText = @"
 ================================================================================
- СПРАВКА: Search-TextInFiles.ps1 — Поиск текста и подстрок внутри файлов
+ СПРАВКА: Search-TextInFiles.ps1 — Поиск текста в файлах и внутри архивов
 ================================================================================
 
 НАЗНАЧЕНИЕ:
-  Ищет указанное текстовое значение внутри файлов в заданной папке (рекурсивно
-  по умолчанию) и выводит:
-    - полный путь к каждому файлу, где найдено совпадение;
+  Ищет указанное текстовое значение внутри файлов и архивов в заданной папке
+  (рекурсивно по умолчанию) и выводит:
+    - полный путь к каждому файлу (для файла в архиве: "<Архив> -> <ВнутреннийПуть>");
     - точное место в файле: номер строки и позиции (столбцы) всех вхождений;
     - содержимое найденной строки (при желании — с соседними строками контекста).
 
-  По умолчанию поиск работает по ПОДСТРОКЕ без учёта регистра — поэтому запрос
-  «Андрей» найдёт как отдельное слово «Андрей», так и слитные варианты вроде
-  «АндрейАндреич», «КлиентАндрей01» или «андрей_иванов».
+  По умолчанию:
+    - поиск работает по ПОДСТРОКЕ без учёта регистра — запрос «Андрей» найдёт
+      как «Андрей», так и слитные варианты («АндрейАндреич», «КлиентАндрей01»);
+    - при встрече архива скрипт автоматически ищет внутри него:
+        * .zip — встроенно через .NET (без внешних зависимостей и без записи на диск);
+        * .7z, .rar, .tar, .gz, .tgz, .bz2, .tbz2, .xz, .txz, .wim, .cab — через 7z.exe;
+        * поддерживаются вложенные архивы (.tar.gz, .tar.bz2, .tar.xz, архив в архиве).
 
 СИНТАКСИС (PowerShell):
   .\Search-TextInFiles.ps1 -Path <папка[, папка2]> -Query <значение>
       [-Include <маски>] [-Exclude <маски>] [-NoRecurse]
       [-CaseSensitive] [-WholeWord | -Regex]
       [-Encoding <Auto|UTF8|Windows1251|OEM866|Unicode|BigEndianUnicode|ASCII>]
-      [-IncludeBinary] [-MaxFileSizeMB <МБ>] [-ContextLines <0..20>]
+      [-IncludeBinary] [-SkipArchives] [-MaxArchiveDepth <1..10>]
+      [-MaxArchiveExtractMB <МБ>] [-SevenZipPath <путь_к_7z.exe>]
+      [-MaxFileSizeMB <МБ>] [-ContextLines <0..20>]
       [-MaxMatches <N>] [-MaxLinePreview <символов>] [-FilesOnly]
       [-OutputPath <файл> [-OutputFormat <Text|CSV|JSON>] [-Force]]
       [-FailOnNoMatch] [-PassThru]
@@ -219,7 +275,9 @@ function Show-ConsoleHelp {
   Search-TextInFiles.bat "Path" "Query"
       [--include <маски>] [--exclude <маски>] [--no-recurse]
       [--case-sensitive] [--whole-word | --regex] [--encoding <кодировка>]
-      [--include-binary] [--max-size-mb <МБ>] [--context <N>]
+      [--include-binary] [--skip-archives] [--max-archive-depth <1..10>]
+      [--max-archive-mb <МБ>] [--7z <путь_к_7z.exe>]
+      [--max-size-mb <МБ>] [--context <N>]
       [--max-matches <N>] [--max-preview <N>] [--files-only]
       [--output <файл>] [--format <Text|CSV|JSON>] [--force]
       [--fail-on-no-match] [--whatif | --dry-run]
@@ -230,10 +288,10 @@ function Show-ConsoleHelp {
 
 ОСНОВНЫЕ ПАРАМЕТРЫ:
   -Help (-h, -?)             Показать эту справку и выйти (код 0).
-  -Path (-SearchPath)        Путь к папке (или список папок/файлов) для поиска [обязательный].
+  -Path (-SearchPath)        Путь к папке (или список папок/файлов/архивов) [обязательный].
   -Query (-Pattern, -Text)   Искомое значение [обязательный].
   -Include (-FileFilter)     Маски/расширения файлов для проверки (напр.: "*.txt","*.log"
-                             или "txt,xml,json"). По умолчанию: * (все файлы).
+                             или "txt,xml,json"). Применяется и внутри архивов.
   -Exclude                   Маски исключаемых файлов и подпапок (напр.: ".git","node_modules","*.bak").
   -NoRecurse                 Искать только в корне папки, без обхода подпапок.
   -CaseSensitive (-cs)       Учитывать регистр букв (по умолчанию поиск без учёта регистра).
@@ -248,11 +306,16 @@ function Show-ConsoleHelp {
                                BigEndianUnicode — UTF-16 BE
                                ASCII            — 7-битный ASCII
   -IncludeBinary             Проверять также бинарные файлы (по умолчанию пропускаются).
-  -MaxFileSizeMB             Максимальный размер одного файла в МБ (0 — без лимита; по умолч. 100).
+  -SkipArchives (-NoArchives)Отключить поиск внутри архивов (по умолчанию поиск в архивах включён).
+  -MaxArchiveDepth           Макс. глубина вложенных архивов (1..10; по умолчанию 3).
+  -MaxArchiveExtractMB       Макс. распакованный размер одного архива в МБ (защита от zip-бомб;
+                             0 — без лимита; по умолчанию 512).
+  -SevenZipPath              Явный путь к 7z.exe (для .7z, .rar, .tar, .gz, .bz2, .xz, .wim, .cab).
+  -MaxFileSizeMB             Макс. размер одного файла в МБ (0 — без лимита; по умолч. 100).
   -ContextLines (-Context)   Число соседних строк контекста до/после совпадения (0..20; по умолч. 0).
   -MaxMatches (-Limit)       Остановить поиск после N совпадений (0 — без лимита).
   -MaxLinePreview            Макс. длина фрагмента строки на экране (0 — целиком; по умолч. 300).
-  -FilesOnly (-ListFiles)    Показать только полные пути найденных файлов и число совпадений.
+  -FilesOnly (-ListFiles)    Показать только полные пути найденных файлов/архивов и число совпадений.
   -OutputPath (-OutFile)     Сохранить результаты поиска в файл.
   -OutputFormat (-Format)    Формат файла отчёта: Text (по умолч.), CSV, JSON.
   -Force                     Перезаписать существующий файл отчёта -OutputPath.
@@ -262,32 +325,30 @@ function Show-ConsoleHelp {
   -LogSplit (-LogPeriod)     Деление логов по времени: None (по умолч.), Day, Hour.
   -LogMode (-LogWriteMode)   Режим записи лога при старте: Append (по умолч.) или Overwrite.
   -LogRetentionDays          Удалять старые логи этой задачи старше N дней (0 — выкл.).
-  -WhatIf                    Режим предварительного просмотра (Dry Run): показать план
-                             сканирования без чтения содержимого файлов и без записи на диск.
+  -WhatIf                    Режим Dry Run: показать список файлов и архивов для проверки
+                             без чтения, без распаковки и без записи на диск.
 
 КОДЫ ВОЗВРАТА:
   0 — Поиск выполнен успешно (или -Help / -WhatIf)
   1 — Критическая ошибка чтения/записи отчёта (или 0 совпадений при -FailOnNoMatch)
   2 — Не указан/не найден путь -Path либо не указано искомое значение -Query
+  3 — Явно указанный в -SevenZipPath файл 7z.exe не найден
   4 — Файл отчёта -OutputPath уже существует (требуется -Force)
   5 — Параллельная запись в -OutputPath заблокирована мьютексом
-  6 — Недопустимое значение параметра (кодировка, формат, regex, параметры логирования и т.п.)
+  6 — Недопустимое значение параметра (кодировка, формат, regex, глубина архива, логи и т.п.)
 
 ПРИМЕРЫ ЗАПУСКА:
-  1) Базовый поиск подстроки (найдёт «Андрей» в «АндрейАндреич» и других слитных строках):
+  1) Поиск «Андрей» в обычных файлах и внутри архивов (.zip, .7z, .tar.gz и др.):
      .\Search-TextInFiles.ps1 -Path "C:\Data\Docs" -Query "Андрей"
 
-  2) Поиск только в .txt и .log, исключая папку backup и файлы .tmp:
-     .\Search-TextInFiles.ps1 -Path "C:\Data" -Query "Андрей" -Include "*.txt","*.log" -Exclude "backup","*.tmp"
+  2) Поиск только в .txt и .log (включая .txt/.log внутри архивов), исключая backup:
+     .\Search-TextInFiles.ps1 -Path "C:\Backups" -Query "Андрей" -Include "*.txt","*.log" -Exclude "backup"
 
-  3) Поиск с учётом регистра и 2 строками контекста вокруг совпадения:
-     .\Search-TextInFiles.ps1 -Path "C:\Logs" -Query "TimeoutException" -CaseSensitive -ContextLines 2
+  3) Поиск без захода внутрь архивов:
+     .\Search-TextInFiles.ps1 -Path "C:\Data" -Query "Андрей" -SkipArchives
 
-  4) Поиск с сохранением подробного отчёта в CSV-файл и записью лога по дням:
-     .\Search-TextInFiles.ps1 -Path "C:\Data" -Query "Андрей" -OutputPath "C:\Reports\andrey.csv" -OutputFormat CSV -Force -LogPath "C:\Logs\search.log" -LogSplit Day
-
-  5) Предварительный просмотр (Dry Run) списка файлов, которые будут проверены:
-     .\Search-TextInFiles.ps1 -Path "C:\Data" -Query "Андрей" -Include "*.xml","*.json" -WhatIf
+  4) Поиск с сохранением подробного отчёта в CSV и дневным логированием:
+     .\Search-TextInFiles.ps1 -Path "C:\Backups" -Query "Андрей" -OutputPath "C:\Reports\andrey.csv" -OutputFormat CSV -Force -LogPath "C:\Logs\search.log" -LogSplit Day
 ================================================================================
 "@
     [Console]::Out.WriteLine($helpText)
@@ -703,6 +764,81 @@ function Test-MatchesAnyWildcard {
     return $false
 }
 
+function Test-IsArchiveFileName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FileName
+    )
+
+    $ext = [System.IO.Path]::GetExtension($FileName)
+    if ([string]::IsNullOrWhiteSpace($ext)) {
+        return $false
+    }
+
+    $lowerExt = $ext.ToLowerInvariant()
+    foreach ($supportedExt in $script:SupportedArchiveExtensions) {
+        if ($lowerExt -eq $supportedExt) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
+function Test-PatternTargetsArchive {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Pattern
+    )
+
+    $lower = $Pattern.Trim().ToLowerInvariant()
+    foreach ($ext in $script:SupportedArchiveExtensions) {
+        if ($lower.EndsWith($ext)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Resolve-SevenZipExecutable {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$ExplicitPath
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        $fullExplicit = [System.IO.Path]::GetFullPath($ExplicitPath.Trim())
+        if (Test-Path -LiteralPath $fullExplicit -PathType Leaf) {
+            return $fullExplicit
+        }
+        return $null
+    }
+
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        $candidates.Add((Join-Path -Path $env:ProgramFiles -ChildPath '7-Zip\7z.exe'))
+    }
+    if (-not [string]::IsNullOrWhiteSpace(${env:ProgramFiles(x86)})) {
+        $candidates.Add((Join-Path -Path ${env:ProgramFiles(x86)} -ChildPath '7-Zip\7z.exe'))
+    }
+
+    foreach ($cand in $candidates) {
+        if (Test-Path -LiteralPath $cand -PathType Leaf) {
+            return $cand
+        }
+    }
+
+    $cmd = Get-Command -Name '7z.exe' -ErrorAction SilentlyContinue
+    if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
+        return $cmd.Source
+    }
+
+    return $null
+}
+
 function Get-TextEncodingInstance {
     [CmdletBinding()]
     param(
@@ -725,7 +861,7 @@ function Get-FileInspectionResult {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [System.IO.FileStream]$Stream,
+        [System.IO.Stream]$Stream,
 
         [Parameter(Mandatory = $true)]
         [string]$RequestedEncoding,
@@ -810,7 +946,6 @@ function Get-FileInspectionResult {
     # Автоопределение между UTF-8 (без BOM) и Windows-1251
     $checkLen = $bytesRead
     if ($bytesRead -eq $sampleSize) {
-        # Отсекаем до 3 незавершённых хвостовых байтов многобайтовой последовательности UTF-8 на границе буфера
         $trim = 0
         while ($trim -lt 3 -and ($checkLen - 1 - $trim) -ge 0) {
             $b = $buffer[$checkLen - 1 - $trim]
@@ -911,7 +1046,6 @@ function Format-LinePreview {
         [int]$MaxPreviewLength
     )
 
-    # Убираем управляющие символы перевода строки/табуляции заменяем аккуратно для читаемого вывода
     $clean = $LineText.Replace("`r", '').Replace("`n", '')
 
     if ($MaxPreviewLength -le 0 -or $clean.Length -le $MaxPreviewLength) {
@@ -931,6 +1065,733 @@ function Format-LinePreview {
     return ('{0}{1}{2}' -f $prefix, $slice, $suffix)
 }
 
+function Test-ArchiveEntryAllowed {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$EntryRelativePath,
+
+        [Parameter(Mandatory = $true)]
+        [bool]$IsNestedArchive,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$InnerIncludePatterns,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ExcludePatterns
+    )
+
+    $normalized = $EntryRelativePath.Replace('/', '\').TrimStart('\')
+    $segments = @($normalized -split '\\' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($segments.Count -eq 0) {
+        return $false
+    }
+
+    $fileName = $segments[$segments.Count - 1]
+
+    if ($null -ne $ExcludePatterns -and $ExcludePatterns.Count -gt 0) {
+        foreach ($seg in $segments) {
+            if (Test-MatchesAnyWildcard -CandidateName $seg -Patterns $ExcludePatterns) {
+                return $false
+            }
+        }
+    }
+
+    if (-not $IsNestedArchive -and $null -ne $InnerIncludePatterns -and $InnerIncludePatterns.Count -gt 0) {
+        if (-not (Test-MatchesAnyWildcard -CandidateName $fileName -Patterns $InnerIncludePatterns)) {
+            return $false
+        }
+    }
+
+    return $true
+}
+
+function Search-ReadableStream {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.IO.Stream]$Stream,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DisplayPath,
+
+        [Parameter(Mandatory = $false)]
+        [string]$ArchivePath,
+
+        [Parameter(Mandatory = $false)]
+        [string]$ArchiveEntry,
+
+        [Parameter(Mandatory = $true)]
+        [hashtable]$Config,
+
+        [Parameter(Mandatory = $true)]
+        [hashtable]$State
+    )
+
+    if ($State.LimitReached) {
+        return
+    }
+
+    $inspection = Get-FileInspectionResult -Stream $Stream -RequestedEncoding $Config.Encoding -AllowBinary $Config.IncludeBinary
+    if ($inspection.IsBinary) {
+        $State.SkippedBinary++
+        Write-Log -Level 'DEBUG' -Message ('Пропущен бинарный файл: "{0}"' -f $DisplayPath)
+        return
+    }
+
+    $State.ScannedFiles++
+    if (-not [string]::IsNullOrWhiteSpace($ArchivePath)) {
+        $State.ScannedArchiveFiles++
+    }
+
+    $streamReader = $null
+    try {
+        # leaveOpen = $true, чтобы вызывающий код сам управлял жизненным циклом базового потока
+        $streamReader = New-Object System.IO.StreamReader($Stream, $inspection.Encoding, $true, 4096, $true)
+
+        $fileMatches = New-Object System.Collections.Generic.List[object]
+        $fileDisplayBlocks = New-Object System.Collections.Generic.List[string]
+        $beforeQueue = New-Object System.Collections.Generic.Queue[object]
+        $lastPrintedLineNum = 0
+        $afterRemaining = 0
+        $lineNumber = 0
+        $fileMatchOccurrences = 0
+
+        while ($null -ne ($line = $streamReader.ReadLine())) {
+            $lineNumber++
+            $hits = Find-MatchesInLine -LineText $line -SearchQuery $Config.Query -CompiledRegex $Config.CompiledRegex -StringComparison $Config.StringComparison
+
+            if ($hits.Count -gt 0) {
+                $columns = New-Object System.Collections.Generic.List[int]
+                $matchedValues = New-Object System.Collections.Generic.List[string]
+                foreach ($h in $hits) {
+                    $columns.Add([int]$h.Column)
+                    $matchedValues.Add([string]$h.Value)
+                }
+
+                $previewText = Format-LinePreview -LineText $line -FirstMatchColumn $columns[0] -MaxPreviewLength $Config.MaxPreview
+
+                $matchObj = [pscustomobject]@{
+                    FilePath     = $DisplayPath
+                    ArchivePath  = if ([string]::IsNullOrWhiteSpace($ArchivePath)) { $null } else { $ArchivePath }
+                    ArchiveEntry = if ([string]::IsNullOrWhiteSpace($ArchiveEntry)) { $null } else { $ArchiveEntry }
+                    LineNumber   = $lineNumber
+                    Columns      = $columns.ToArray()
+                    MatchCount   = $hits.Count
+                    Matches      = $matchedValues.ToArray()
+                    LineText     = $previewText
+                }
+
+                $fileMatches.Add($matchObj)
+                $State.AllResults.Add($matchObj)
+                $fileMatchOccurrences += $hits.Count
+                $State.TotalMatches += $hits.Count
+
+                if (-not $Config.FilesOnly) {
+                    if ($Config.ContextLines -gt 0 -and $beforeQueue.Count -gt 0) {
+                        foreach ($ctxItem in $beforeQueue) {
+                            if ($ctxItem.LineNumber -gt $lastPrintedLineNum) {
+                                $ctxPreview = Format-LinePreview -LineText $ctxItem.Text -FirstMatchColumn 1 -MaxPreviewLength $Config.MaxPreview
+                                $fileDisplayBlocks.Add(('    [контекст] Строка {0}: {1}' -f $ctxItem.LineNumber, $ctxPreview))
+                                $lastPrintedLineNum = $ctxItem.LineNumber
+                            }
+                        }
+                    }
+
+                    $posLabel = if ($columns.Count -eq 1) {
+                        'поз. {0}' -f $columns[0]
+                    }
+                    else {
+                        'поз. {0}' -f ($columns -join ', ')
+                    }
+
+                    $fileDisplayBlocks.Add(('  Строка {0}, {1}: {2}' -f $lineNumber, $posLabel, $previewText))
+                    $lastPrintedLineNum = $lineNumber
+                    $afterRemaining = $Config.ContextLines
+                }
+
+                if ($Config.MaxMatches -gt 0 -and $State.TotalMatches -ge $Config.MaxMatches) {
+                    $State.LimitReached = $true
+                    break
+                }
+            }
+            elseif ($afterRemaining -gt 0 -and -not $Config.FilesOnly) {
+                if ($lineNumber -gt $lastPrintedLineNum) {
+                    $ctxPreview = Format-LinePreview -LineText $line -FirstMatchColumn 1 -MaxPreviewLength $Config.MaxPreview
+                    $fileDisplayBlocks.Add(('    [контекст] Строка {0}: {1}' -f $lineNumber, $ctxPreview))
+                    $lastPrintedLineNum = $lineNumber
+                }
+                $afterRemaining--
+            }
+
+            if ($Config.ContextLines -gt 0) {
+                $beforeQueue.Enqueue([pscustomobject]@{ LineNumber = $lineNumber; Text = $line })
+                while ($beforeQueue.Count -gt $Config.ContextLines) {
+                    $null = $beforeQueue.Dequeue()
+                }
+            }
+        }
+
+        if ($fileMatches.Count -gt 0) {
+            $State.MatchedFiles++
+            $State.ReportLines.Add('')
+            [Console]::Out.WriteLine('')
+
+            $fileTitle = '[ФАЙЛ #{0}] {1} (совпадений: {2}, строк: {3})' -f $State.MatchedFiles, $DisplayPath, $fileMatchOccurrences, $fileMatches.Count
+            $State.ReportLines.Add($fileTitle)
+            [Console]::Out.WriteLine($fileTitle)
+
+            if (-not $Config.FilesOnly) {
+                foreach ($dispLine in $fileDisplayBlocks) {
+                    $State.ReportLines.Add($dispLine)
+                    [Console]::Out.WriteLine($dispLine)
+                }
+            }
+        }
+    }
+    finally {
+        if ($null -ne $streamReader) {
+            $streamReader.Dispose()
+        }
+    }
+}
+
+function Copy-StreamWithLimit {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.IO.Stream]$SourceStream,
+
+        [Parameter(Mandatory = $true)]
+        [int64]$MaxBytes
+    )
+
+    $memStream = New-Object System.IO.MemoryStream
+    $buf = New-Object byte[] 65536
+    $totalRead = [int64]0
+
+    while ($true) {
+        $readCount = $SourceStream.Read($buf, 0, $buf.Length)
+        if ($readCount -le 0) {
+            break
+        }
+        $totalRead += $readCount
+        if ($MaxBytes -gt 0 -and $totalRead -gt $MaxBytes) {
+            $memStream.Dispose()
+            return $null
+        }
+        $memStream.Write($buf, 0, $readCount)
+    }
+
+    $null = $memStream.Seek(0, [System.IO.SeekOrigin]::Begin)
+    return $memStream
+}
+
+function Ensure-ArchiveTempRoot {
+    [CmdletBinding()]
+    param()
+
+    if ([string]::IsNullOrWhiteSpace($script:ArchiveTempRoot)) {
+        $runId = [System.Guid]::NewGuid().ToString('N').Substring(0, 10)
+        $script:ArchiveTempRoot = Join-Path -Path $env:TEMP -ChildPath ('ShellKit_SearchArc_{0}' -f $runId)
+    }
+    if (-not (Test-Path -LiteralPath $script:ArchiveTempRoot -PathType Container)) {
+        $null = New-Item -Path $script:ArchiveTempRoot -ItemType Directory -Force -Confirm:$false
+    }
+    return $script:ArchiveTempRoot
+}
+
+function Search-ZipArchiveStream {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.IO.Stream]$ArchiveStream,
+
+        [Parameter(Mandatory = $true)]
+        [string]$RootArchivePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DisplayPrefix,
+
+        [Parameter(Mandatory = $false)]
+        [string]$EntryPrefix,
+
+        [Parameter(Mandatory = $true)]
+        [int]$CurrentDepth,
+
+        [Parameter(Mandatory = $true)]
+        [hashtable]$Config,
+
+        [Parameter(Mandatory = $true)]
+        [hashtable]$State
+    )
+
+    $zipArchive = $null
+    try {
+        $zipArchive = New-Object System.IO.Compression.ZipArchive($ArchiveStream, [System.IO.Compression.ZipArchiveMode]::Read, $true)
+        $State.ArchivesInspected++
+
+        $totalArchiveReadBytes = [int64]0
+
+        foreach ($entry in $zipArchive.Entries) {
+            if ($State.LimitReached) {
+                break
+            }
+
+            # Пропускаем каталоги внутри ZIP
+            if ([string]::IsNullOrEmpty($entry.Name) -or $entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {
+                continue
+            }
+
+            $cleanEntryPath = $entry.FullName.Replace('/', '\').TrimStart('\')
+            $isNestedArchive = Test-IsArchiveFileName -FileName $entry.Name
+
+            if (-not (Test-ArchiveEntryAllowed -EntryRelativePath $cleanEntryPath -IsNestedArchive $isNestedArchive -InnerIncludePatterns $Config.InnerIncludePatterns -ExcludePatterns $Config.ExcludePatterns)) {
+                continue
+            }
+
+            $entryDisplayPath = '{0} -> {1}' -f $DisplayPrefix, $cleanEntryPath
+            $combinedEntry = if ([string]::IsNullOrWhiteSpace($EntryPrefix)) {
+                $cleanEntryPath
+            }
+            else {
+                '{0} -> {1}' -f $EntryPrefix, $cleanEntryPath
+            }
+
+            # Проверка лимита размера отдельного файла и суммарного лимита архива
+            if (-not $isNestedArchive -and $Config.MaxFileSizeBytes -gt 0 -and $entry.Length -gt $Config.MaxFileSizeBytes) {
+                $State.SkippedTooLarge++
+                Write-Log -Level 'DEBUG' -Message ('Пропущен слишком большой файл внутри архива ({0} байт): "{1}"' -f $entry.Length, $entryDisplayPath)
+                continue
+            }
+
+            if ($Config.MaxArchiveExtractBytes -gt 0 -and ($totalArchiveReadBytes + $entry.Length) -gt $Config.MaxArchiveExtractBytes) {
+                $State.SkippedArchives++
+                Write-Log -Level 'WARNING' -Message ('Архив "{0}" превышает лимит -MaxArchiveExtractMB ({1} МБ): дальнейшее чтение архива остановлено.' -f $DisplayPrefix, $Config.MaxArchiveExtractMB)
+                break
+            }
+
+            if ($isNestedArchive) {
+                if ($CurrentDepth -ge $Config.MaxArchiveDepth) {
+                    $State.SkippedArchives++
+                    Write-Log -Level 'DEBUG' -Message ('Достигнута максимальная глубина вложенных архивов ({0}), пропущен: "{1}"' -f $Config.MaxArchiveDepth, $entryDisplayPath)
+                    continue
+                }
+
+                $nestedLimit = if ($Config.MaxArchiveExtractBytes -gt 0) { $Config.MaxArchiveExtractBytes } else { [int64]0 }
+                $entryStream = $null
+                $memStream = $null
+                $tempNestedPath = $null
+                try {
+                    $entryStream = $entry.Open()
+                    $memStream = Copy-StreamWithLimit -SourceStream $entryStream -MaxBytes $nestedLimit
+                    if ($null -eq $memStream) {
+                        $State.SkippedArchives++
+                        Write-Log -Level 'WARNING' -Message ('Вложенный архив превышает лимит размера и пропущен: "{0}"' -f $entryDisplayPath)
+                        continue
+                    }
+                    $totalArchiveReadBytes += $memStream.Length
+
+                    $nestedExt = [System.IO.Path]::GetExtension($entry.Name).ToLowerInvariant()
+                    if ($nestedExt -eq '.zip') {
+                        Search-ZipArchiveStream `
+                            -ArchiveStream $memStream `
+                            -RootArchivePath $RootArchivePath `
+                            -DisplayPrefix $entryDisplayPath `
+                            -EntryPrefix $combinedEntry `
+                            -CurrentDepth ($CurrentDepth + 1) `
+                            -Config $Config `
+                            -State $State
+                    }
+                    else {
+                        $tempRoot = Ensure-ArchiveTempRoot
+                        $safeNestedName = 'nested_{0}{1}' -f ([System.Guid]::NewGuid().ToString('N').Substring(0, 10)), $nestedExt
+                        $tempNestedPath = Join-Path -Path $tempRoot -ChildPath $safeNestedName
+                        [System.IO.File]::WriteAllBytes($tempNestedPath, $memStream.ToArray())
+                        Search-SevenZipArchiveFile `
+                            -ArchiveFilePath $tempNestedPath `
+                            -RootArchivePath $RootArchivePath `
+                            -DisplayPrefix $entryDisplayPath `
+                            -EntryPrefix $combinedEntry `
+                            -CurrentDepth ($CurrentDepth + 1) `
+                            -Config $Config `
+                            -State $State
+                    }
+                }
+                catch {
+                    $State.SkippedArchives++
+                    Write-Log -Level 'WARNING' -Message ('Не удалось прочитать вложенный архив "{0}": {1}' -f $entryDisplayPath, $_.Exception.Message)
+                }
+                finally {
+                    if ($null -ne $memStream) { $memStream.Dispose() }
+                    if ($null -ne $entryStream) { $entryStream.Dispose() }
+                    if (-not [string]::IsNullOrWhiteSpace($tempNestedPath) -and (Test-Path -LiteralPath $tempNestedPath -PathType Leaf)) {
+                        Remove-Item -LiteralPath $tempNestedPath -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                continue
+            }
+
+            $entryStream = $null
+            $memStream = $null
+            try {
+                $entryStream = $entry.Open()
+                $effectiveLimit = $Config.MaxFileSizeBytes
+                if ($Config.MaxArchiveExtractBytes -gt 0) {
+                    $remainingArcBytes = $Config.MaxArchiveExtractBytes - $totalArchiveReadBytes
+                    if ($remainingArcBytes -le 0) {
+                        $State.SkippedArchives++
+                        break
+                    }
+                    if ($effectiveLimit -eq 0 -or $remainingArcBytes -lt $effectiveLimit) {
+                        $effectiveLimit = $remainingArcBytes
+                    }
+                }
+
+                $memStream = Copy-StreamWithLimit -SourceStream $entryStream -MaxBytes $effectiveLimit
+                if ($null -eq $memStream) {
+                    $State.SkippedTooLarge++
+                    Write-Log -Level 'DEBUG' -Message ('Пропущен файл внутри архива, превысивший лимит размера при распаковке: "{0}"' -f $entryDisplayPath)
+                    continue
+                }
+
+                $totalArchiveReadBytes += $memStream.Length
+                Search-ReadableStream `
+                    -Stream $memStream `
+                    -DisplayPath $entryDisplayPath `
+                    -ArchivePath $RootArchivePath `
+                    -ArchiveEntry $combinedEntry `
+                    -Config $Config `
+                    -State $State
+            }
+            catch {
+                $State.ReadErrors++
+                Write-Log -Level 'WARNING' -Message ('Не удалось прочитать файл внутри архива "{0}": {1}' -f $entryDisplayPath, $_.Exception.Message)
+            }
+            finally {
+                if ($null -ne $memStream) { $memStream.Dispose() }
+                if ($null -ne $entryStream) { $entryStream.Dispose() }
+            }
+        }
+    }
+    finally {
+        if ($null -ne $zipArchive) {
+            $zipArchive.Dispose()
+        }
+    }
+}
+
+function Search-SevenZipArchiveFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ArchiveFilePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$RootArchivePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DisplayPrefix,
+
+        [Parameter(Mandatory = $false)]
+        [string]$EntryPrefix,
+
+        [Parameter(Mandatory = $true)]
+        [int]$CurrentDepth,
+
+        [Parameter(Mandatory = $true)]
+        [hashtable]$Config,
+
+        [Parameter(Mandatory = $true)]
+        [hashtable]$State
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Config.SevenZipExe)) {
+        $State.SkippedArchives++
+        if (-not $State.WarnedMissingSevenZip) {
+            $State.WarnedMissingSevenZip = $true
+            Write-Log -Level 'WARNING' -Message ('Для поиска внутри архивов не-ZIP (обнаружен "{0}") не найден 7z.exe. Установите 7-Zip или укажите путь через -SevenZipPath (формат .zip работает без 7-Zip).' -f $DisplayPrefix)
+        }
+        return
+    }
+
+    # 1. Предварительный анализ оглавления архива (без зависания на пароле: -p"" -y)
+    # В PowerShell 5.1 при $ErrorActionPreference='Stop' вывод native stderr через 2>&1 вызывает исключение,
+    # поэтому временно переключаем на Continue на время вызова 7z.exe.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $listOutput = & $Config.SevenZipExe 'l' '-slt' '-p""' '-y' '--' $ArchiveFilePath 2>&1
+        $listExitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($listExitCode -ne 0) {
+        $State.SkippedArchives++
+        $listText = ($listOutput | Out-String)
+        if ($listText -imatch 'Wrong password|Can not open encrypted|Encrypted') {
+            Write-Log -Level 'WARNING' -Message ('Архив защищён паролем и пропущен: "{0}".' -f $DisplayPrefix)
+        }
+        else {
+            Write-Log -Level 'WARNING' -Message ('Не удалось прочитать оглавление архива "{0}" (код 7z: {1}).' -f $DisplayPrefix, $listExitCode)
+        }
+        return
+    }
+
+    $totalUncompressedBytes = [int64]0
+    $hasEncryptedEntries = $false
+    foreach ($lineObj in $listOutput) {
+        $l = [string]$lineObj
+        if ($l -eq 'Encrypted = +') {
+            $hasEncryptedEntries = $true
+        }
+        elseif ($l -match '^Size = (\d+)$') {
+            $entryBytes = [int64]0
+            if ([int64]::TryParse($Matches[1], [ref]$entryBytes)) {
+                $totalUncompressedBytes += $entryBytes
+            }
+        }
+    }
+
+    if ($hasEncryptedEntries) {
+        $State.SkippedArchives++
+        Write-Log -Level 'WARNING' -Message ('Архив содержит зашифрованные файлы и пропущен (без ввода пароля): "{0}".' -f $DisplayPrefix)
+        return
+    }
+
+    if ($Config.MaxArchiveExtractBytes -gt 0 -and $totalUncompressedBytes -gt $Config.MaxArchiveExtractBytes) {
+        $State.SkippedArchives++
+        $sizeMB = [Math]::Round($totalUncompressedBytes / 1MB, 1)
+        Write-Log -Level 'WARNING' -Message ('Архив "{0}" пропущен: распакованный размер ({1} МБ) превышает лимит -MaxArchiveExtractMB ({2} МБ).' -f $DisplayPrefix, $sizeMB, $Config.MaxArchiveExtractMB)
+        return
+    }
+
+    # 2. Безопасная временная распаковка в изолированный каталог
+    $tempRoot = Ensure-ArchiveTempRoot
+    $extractDir = Join-Path -Path $tempRoot -ChildPath ('ext_{0}' -f ([System.Guid]::NewGuid().ToString('N').Substring(0, 10)))
+    $null = New-Item -Path $extractDir -ItemType Directory -Force -Confirm:$false
+
+    try {
+        $prevEapExt = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $extractOutput = & $Config.SevenZipExe 'x' ('-o{0}' -f $extractDir) '-p""' '-y' '--' $ArchiveFilePath 2>&1
+            $extractExitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $prevEapExt
+        }
+        if ($extractExitCode -ne 0) {
+            $State.SkippedArchives++
+            $errSnippet = (($extractOutput | Select-Object -Last 5) -join ' ').Trim()
+            Write-Log -Level 'WARNING' -Message ('Не удалось распаковать архив "{0}" (код 7z: {1}): {2}' -f $DisplayPrefix, $extractExitCode, $errSnippet)
+            return
+        }
+
+        $State.ArchivesInspected++
+        $normExtractRoot = [System.IO.Path]::GetFullPath($extractDir).TrimEnd('\') + '\'
+
+        $extractedFiles = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+        $dirStack = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
+        $dirStack.Push((Get-Item -LiteralPath $extractDir -Force))
+
+        while ($dirStack.Count -gt 0) {
+            $curDir = $dirStack.Pop()
+            foreach ($fi in @($curDir.GetFiles())) {
+                if (($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $State.SkippedReparse++
+                    continue
+                }
+                $extractedFiles.Add($fi)
+            }
+            $subs = @($curDir.GetDirectories())
+            for ($si = $subs.Count - 1; $si -ge 0; $si--) {
+                $subDir = $subs[$si]
+                if (($subDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $State.SkippedReparse++
+                    continue
+                }
+                $dirStack.Push($subDir)
+            }
+        }
+
+        foreach ($exFile in $extractedFiles) {
+            if ($State.LimitReached) {
+                break
+            }
+
+            $fullEx = [System.IO.Path]::GetFullPath($exFile.FullName)
+            if (-not $fullEx.StartsWith($normExtractRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                # Защита от выхода за пределы временного каталога
+                continue
+            }
+
+            $relPath = $fullEx.Substring($normExtractRoot.Length)
+            $isNestedArchive = Test-IsArchiveFileName -FileName $exFile.Name
+
+            if (-not (Test-ArchiveEntryAllowed -EntryRelativePath $relPath -IsNestedArchive $isNestedArchive -InnerIncludePatterns $Config.InnerIncludePatterns -ExcludePatterns $Config.ExcludePatterns)) {
+                continue
+            }
+
+            $entryDisplayPath = '{0} -> {1}' -f $DisplayPrefix, $relPath
+            $combinedEntry = if ([string]::IsNullOrWhiteSpace($EntryPrefix)) {
+                $relPath
+            }
+            else {
+                '{0} -> {1}' -f $EntryPrefix, $relPath
+            }
+
+            if ($isNestedArchive) {
+                if ($CurrentDepth -ge $Config.MaxArchiveDepth) {
+                    $State.SkippedArchives++
+                    Write-Log -Level 'DEBUG' -Message ('Достигнута максимальная глубина вложенных архивов ({0}), пропущен: "{1}"' -f $Config.MaxArchiveDepth, $entryDisplayPath)
+                    continue
+                }
+
+                Search-ArchiveFile `
+                    -ArchiveFilePath $exFile.FullName `
+                    -RootArchivePath $RootArchivePath `
+                    -DisplayPrefix $entryDisplayPath `
+                    -EntryPrefix $combinedEntry `
+                    -CurrentDepth ($CurrentDepth + 1) `
+                    -Config $Config `
+                    -State $State
+                continue
+            }
+
+            if ($Config.MaxFileSizeBytes -gt 0 -and $exFile.Length -gt $Config.MaxFileSizeBytes) {
+                $State.SkippedTooLarge++
+                Write-Log -Level 'DEBUG' -Message ('Пропущен слишком большой файл внутри архива ({0} байт): "{1}"' -f $exFile.Length, $entryDisplayPath)
+                continue
+            }
+
+            $fs = $null
+            try {
+                $fs = New-Object System.IO.FileStream(
+                    $exFile.FullName,
+                    [System.IO.FileMode]::Open,
+                    [System.IO.FileAccess]::Read,
+                    ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+                )
+                Search-ReadableStream `
+                    -Stream $fs `
+                    -DisplayPath $entryDisplayPath `
+                    -ArchivePath $RootArchivePath `
+                    -ArchiveEntry $combinedEntry `
+                    -Config $Config `
+                    -State $State
+            }
+            catch {
+                $State.ReadErrors++
+                Write-Log -Level 'WARNING' -Message ('Не удалось прочитать извлечённый файл "{0}": {1}' -f $entryDisplayPath, $_.Exception.Message)
+            }
+            finally {
+                if ($null -ne $fs) {
+                    $fs.Dispose()
+                }
+            }
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $extractDir -PathType Container) {
+            Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Search-ArchiveFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ArchiveFilePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$RootArchivePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DisplayPrefix,
+
+        [Parameter(Mandatory = $false)]
+        [string]$EntryPrefix,
+
+        [Parameter(Mandatory = $true)]
+        [int]$CurrentDepth,
+
+        [Parameter(Mandatory = $true)]
+        [hashtable]$Config,
+
+        [Parameter(Mandatory = $true)]
+        [hashtable]$State
+    )
+
+    if ($State.LimitReached) {
+        return
+    }
+
+    $ext = [System.IO.Path]::GetExtension($ArchiveFilePath).ToLowerInvariant()
+    if ($ext -eq '.zip') {
+        $fs = $null
+        $fallbackTo7z = $false
+        try {
+            $fs = New-Object System.IO.FileStream(
+                $ArchiveFilePath,
+                [System.IO.FileMode]::Open,
+                [System.IO.FileAccess]::Read,
+                ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+            )
+            Search-ZipArchiveStream `
+                -ArchiveStream $fs `
+                -RootArchivePath $RootArchivePath `
+                -DisplayPrefix $DisplayPrefix `
+                -EntryPrefix $EntryPrefix `
+                -CurrentDepth $CurrentDepth `
+                -Config $Config `
+                -State $State
+        }
+        catch [System.IO.InvalidDataException], [System.NotSupportedException] {
+            if (-not [string]::IsNullOrWhiteSpace($Config.SevenZipExe)) {
+                $fallbackTo7z = $true
+                Write-Log -Level 'DEBUG' -Message ('Встроенный парсер ZIP не смог открыть "{0}" ({1}); пробуем через 7z.exe...' -f $DisplayPrefix, $_.Exception.Message)
+            }
+            else {
+                $State.SkippedArchives++
+                Write-Log -Level 'WARNING' -Message ('Не удалось открыть ZIP-архив "{0}": {1}' -f $DisplayPrefix, $_.Exception.Message)
+            }
+        }
+        catch {
+            $State.SkippedArchives++
+            Write-Log -Level 'WARNING' -Message ('Ошибка при чтении ZIP-архива "{0}": {1}' -f $DisplayPrefix, $_.Exception.Message)
+        }
+        finally {
+            if ($null -ne $fs) {
+                $fs.Dispose()
+            }
+        }
+
+        if ($fallbackTo7z) {
+            Search-SevenZipArchiveFile `
+                -ArchiveFilePath $ArchiveFilePath `
+                -RootArchivePath $RootArchivePath `
+                -DisplayPrefix $DisplayPrefix `
+                -EntryPrefix $EntryPrefix `
+                -CurrentDepth $CurrentDepth `
+                -Config $Config `
+                -State $State
+        }
+        return
+    }
+
+    Search-SevenZipArchiveFile `
+        -ArchiveFilePath $ArchiveFilePath `
+        -RootArchivePath $RootArchivePath `
+        -DisplayPrefix $DisplayPrefix `
+        -EntryPrefix $EntryPrefix `
+        -CurrentDepth $CurrentDepth `
+        -Config $Config `
+        -State $State
+}
+
 function Get-FilesToSearch {
     [CmdletBinding()]
     param(
@@ -940,8 +1801,14 @@ function Get-FilesToSearch {
         [Parameter(Mandatory = $true)]
         [bool]$Recurse,
 
+        [Parameter(Mandatory = $true)]
+        [bool]$SearchArchives,
+
         [Parameter(Mandatory = $false)]
         [string[]]$IncludePatterns,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ArchiveIncludePatterns,
 
         [Parameter(Mandatory = $false)]
         [string[]]$ExcludePatterns,
@@ -957,6 +1824,7 @@ function Get-FilesToSearch {
     $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     $hasInclude = ($null -ne $IncludePatterns -and $IncludePatterns.Count -gt 0)
+    $hasArchiveSpecificInclude = ($null -ne $ArchiveIncludePatterns -and $ArchiveIncludePatterns.Count -gt 0)
     $hasExclude = ($null -ne $ExcludePatterns -and $ExcludePatterns.Count -gt 0)
 
     foreach ($rawTarget in $TargetPaths) {
@@ -972,7 +1840,13 @@ function Get-FilesToSearch {
             if ($hasExclude -and (Test-MatchesAnyWildcard -CandidateName $fi.Name -Patterns $ExcludePatterns)) {
                 continue
             }
-            if ($hasInclude -and -not (Test-MatchesAnyWildcard -CandidateName $fi.Name -Patterns $IncludePatterns)) {
+            $isArc = $SearchArchives -and (Test-IsArchiveFileName -FileName $fi.Name)
+            if ($isArc) {
+                if ($hasArchiveSpecificInclude -and -not (Test-MatchesAnyWildcard -CandidateName $fi.Name -Patterns $ArchiveIncludePatterns)) {
+                    continue
+                }
+            }
+            elseif ($hasInclude -and -not (Test-MatchesAnyWildcard -CandidateName $fi.Name -Patterns $IncludePatterns)) {
                 continue
             }
             if ($seenPaths.Add($fi.FullName)) {
@@ -988,7 +1862,6 @@ function Get-FilesToSearch {
         while ($dirStack.Count -gt 0) {
             $currentDir = $dirStack.Pop()
 
-            # Файлы в текущем каталоге
             $filesInDir = @()
             try {
                 $filesInDir = @($currentDir.GetFiles())
@@ -1010,7 +1883,13 @@ function Get-FilesToSearch {
                     continue
                 }
 
-                if ($hasInclude -and -not (Test-MatchesAnyWildcard -CandidateName $fileInfo.Name -Patterns $IncludePatterns)) {
+                $isArc = $SearchArchives -and (Test-IsArchiveFileName -FileName $fileInfo.Name)
+                if ($isArc) {
+                    if ($hasArchiveSpecificInclude -and -not (Test-MatchesAnyWildcard -CandidateName $fileInfo.Name -Patterns $ArchiveIncludePatterns)) {
+                        continue
+                    }
+                }
+                elseif ($hasInclude -and -not (Test-MatchesAnyWildcard -CandidateName $fileInfo.Name -Patterns $IncludePatterns)) {
                     continue
                 }
 
@@ -1030,7 +1909,6 @@ function Get-FilesToSearch {
                     continue
                 }
 
-                # Добавляем в обратном порядке, чтобы стек обрабатывал в алфавитном порядке
                 for ($i = $subDirs.Count - 1; $i -ge 0; $i--) {
                     $sub = $subDirs[$i]
                     if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -1086,17 +1964,19 @@ function Write-SearchReportFile {
             $csvRows = New-Object System.Collections.Generic.List[object]
             foreach ($r in $Results) {
                 $csvRows.Add([pscustomobject]@{
-                    FilePath   = $r.FilePath
-                    LineNumber = $r.LineNumber
-                    Columns    = ($r.Columns -join ', ')
-                    MatchCount = $r.MatchCount
-                    Matches    = ($r.Matches -join '; ')
-                    LineText   = $r.LineText
+                    FilePath     = $r.FilePath
+                    ArchivePath  = $r.ArchivePath
+                    ArchiveEntry = $r.ArchiveEntry
+                    LineNumber   = $r.LineNumber
+                    Columns      = ($r.Columns -join ', ')
+                    MatchCount   = $r.MatchCount
+                    Matches      = ($r.Matches -join '; ')
+                    LineText     = $r.LineText
                 })
             }
 
             if ($csvRows.Count -eq 0) {
-                [System.IO.File]::WriteAllText($TargetPath, '"FilePath","LineNumber","Columns","MatchCount","Matches","LineText"' + [Environment]::NewLine, $utf8Bom)
+                [System.IO.File]::WriteAllText($TargetPath, '"FilePath","ArchivePath","ArchiveEntry","LineNumber","Columns","MatchCount","Matches","LineText"' + [Environment]::NewLine, $utf8Bom)
             }
             else {
                 $csvText = ($csvRows | ConvertTo-Csv -NoTypeInformation) -join [Environment]::NewLine
@@ -1131,7 +2011,7 @@ $hasMutexHandle = $false
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
 try {
-    # 1. Валидация параметров логирования (до записи в файл)
+    # 1. Валидация параметров логирования
     $logOptionsExplicitlyUsed = $PSBoundParameters.ContainsKey('LogSplit') -or
                                 $PSBoundParameters.ContainsKey('LogMode') -or
                                 $PSBoundParameters.ContainsKey('LogRetentionDays')
@@ -1235,6 +2115,28 @@ try {
     }
     $effectiveMaxFileSizeBytes = [int64]$maxSizeParsed.Value * 1024L * 1024L
 
+    $maxArchiveDepthParsed = ConvertTo-NonNegativeInt -RawValue $MaxArchiveDepth -DefaultValue 3 -MinValue 1 -MaxValue 10
+    if (-not $maxArchiveDepthParsed.IsValid) {
+        Write-Log -Level 'ERROR' -Message ('Недопустимое значение параметра -MaxArchiveDepth: "{0}".' -f $MaxArchiveDepth)
+        [Console]::Error.WriteLine('[ПОДСКАЗКА] Укажите целую глубину вложенности архивов от 1 до 10 (по умолчанию 3).')
+        [Console]::Error.WriteLine('[ПОДСКАЗКА] Пример: .\Search-TextInFiles.ps1 -Path "C:\Backups" -Query "Андрей" -MaxArchiveDepth 2')
+        [Console]::Error.WriteLine('[ПОДСКАЗКА] Подробная справка: .\Search-TextInFiles.ps1 -Help')
+        $exitCode = 6
+        exit $exitCode
+    }
+    $effectiveMaxArchiveDepth = $maxArchiveDepthParsed.Value
+
+    $maxArchiveExtractParsed = ConvertTo-NonNegativeInt -RawValue $MaxArchiveExtractMB -DefaultValue 512 -MinValue 0 -MaxValue 102400
+    if (-not $maxArchiveExtractParsed.IsValid) {
+        Write-Log -Level 'ERROR' -Message ('Недопустимое значение параметра -MaxArchiveExtractMB: "{0}".' -f $MaxArchiveExtractMB)
+        [Console]::Error.WriteLine('[ПОДСКАЗКА] Укажите целое число от 0 до 102400 МБ (0 — без лимита, по умолчанию 512).')
+        [Console]::Error.WriteLine('[ПОДСКАЗКА] Пример: .\Search-TextInFiles.ps1 -Path "C:\Backups" -Query "Андрей" -MaxArchiveExtractMB 1024')
+        [Console]::Error.WriteLine('[ПОДСКАЗКА] Подробная справка: .\Search-TextInFiles.ps1 -Help')
+        $exitCode = 6
+        exit $exitCode
+    }
+    $effectiveMaxArchiveExtractBytes = [int64]$maxArchiveExtractParsed.Value * 1024L * 1024L
+
     $contextParsed = ConvertTo-NonNegativeInt -RawValue $ContextLines -DefaultValue 0 -MinValue 0 -MaxValue 20
     if (-not $contextParsed.IsValid) {
         Write-Log -Level 'ERROR' -Message ('Недопустимое значение параметра -ContextLines: "{0}".' -f $ContextLines)
@@ -1267,6 +2169,21 @@ try {
         exit $exitCode
     }
     $effectiveMaxPreview = $maxPreviewParsed.Value
+
+    # Проверка 7z.exe (если поиск в архивах активен)
+    $searchArchivesEnabled = -not $SkipArchives.IsPresent
+    $resolvedSevenZipExe = $null
+    if ($searchArchivesEnabled) {
+        $resolvedSevenZipExe = Resolve-SevenZipExecutable -ExplicitPath $SevenZipPath
+        if (-not [string]::IsNullOrWhiteSpace($SevenZipPath) -and [string]::IsNullOrWhiteSpace($resolvedSevenZipExe)) {
+            Write-Log -Level 'ERROR' -Message ('Указанный в -SevenZipPath исполняемый файл 7z.exe не найден: "{0}".' -f $SevenZipPath)
+            [Console]::Error.WriteLine('[ПОДСКАЗКА] Проверьте путь к 7z.exe (обычно "C:\Program Files\7-Zip\7z.exe") или уберите -SevenZipPath для автопоиска.')
+            [Console]::Error.WriteLine('[ПОДСКАЗКА] Пример: .\Search-TextInFiles.ps1 -Path "C:\Backups" -Query "Андрей" -SevenZipPath "C:\Program Files\7-Zip\7z.exe"')
+            [Console]::Error.WriteLine('[ПОДСКАЗКА] Подробная справка: .\Search-TextInFiles.ps1 -Help')
+            $exitCode = 3
+            exit $exitCode
+        }
+    }
 
     # 4. Проверка существования указанных путей
     $resolvedTargets = New-Object System.Collections.Generic.List[string]
@@ -1365,9 +2282,20 @@ try {
         }
     }
 
-    # 7. Нормализация масок -Include и -Exclude
+    # 7. Нормализация масок -Include и -Exclude (разделяем архивные и обычные маски для умной фильтрации внутри архивов)
     $includeList = ConvertTo-NormalizedPatterns -RawPatterns $Include -NormalizeBareExtensions
     $excludeList = ConvertTo-NormalizedPatterns -RawPatterns $Exclude
+
+    $archiveIncludeList = New-Object System.Collections.Generic.List[string]
+    $innerIncludeList = New-Object System.Collections.Generic.List[string]
+    foreach ($incPat in $includeList) {
+        if (Test-PatternTargetsArchive -Pattern $incPat) {
+            $archiveIncludeList.Add($incPat)
+        }
+        else {
+            $innerIncludeList.Add($incPat)
+        }
+    }
 
     $searchModeDesc = if ($Regex.IsPresent) {
         'регулярное выражение'
@@ -1379,22 +2307,25 @@ try {
         'подстрока (включая слитный текст)'
     }
     $caseDesc = if ($CaseSensitive.IsPresent) { 'с учётом регистра' } else { 'без учёта регистра' }
+    $archiveModeDesc = if ($searchArchivesEnabled) { 'вкл.' } else { 'выкл.' }
     $recurseEnabled = -not $NoRecurse.IsPresent
 
-    Write-Log -Level 'INFO' -Message ('Запуск поиска: значение="{0}" ({1}, {2}), каталоги="{3}", рекурсия={4}, кодировка={5}.' -f $Query, $searchModeDesc, $caseDesc, ($resolvedTargets -join '; '), $recurseEnabled, $resolvedEncoding)
+    Write-Log -Level 'INFO' -Message ('Запуск поиска: значение="{0}" ({1}, {2}), каталоги="{3}", рекурсия={4}, архивы={5}, кодировка={6}.' -f $Query, $searchModeDesc, $caseDesc, ($resolvedTargets -join '; '), $recurseEnabled, $archiveModeDesc, $resolvedEncoding)
 
-    # 8. Сбор списка файлов для сканирования
+    # 8. Сбор списка файлов и архивов для сканирования
     $skippedReparse = 0
     $accessErrors = 0
     $candidateFiles = Get-FilesToSearch `
         -TargetPaths $resolvedTargets.ToArray() `
         -Recurse $recurseEnabled `
+        -SearchArchives $searchArchivesEnabled `
         -IncludePatterns $includeList.ToArray() `
+        -ArchiveIncludePatterns $archiveIncludeList.ToArray() `
         -ExcludePatterns $excludeList.ToArray() `
         -SkippedReparseRef ([ref]$skippedReparse) `
         -AccessErrorsRef ([ref]$accessErrors)
 
-    # Исключаем сам файл отчёта и активный лог-файл из сканирования, чтобы не искать в собственных служебных файлах
+    # Исключаем собственный файл отчёта и активный лог-файл
     $selfExcludedPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     if (-not [string]::IsNullOrWhiteSpace($resolvedOutputPath)) {
         $null = $selfExcludedPaths.Add($resolvedOutputPath)
@@ -1414,59 +2345,107 @@ try {
 
     # Режим предварительного просмотра (-WhatIf / Dry Run)
     if ($WhatIfPreference) {
-        Write-Log -Level 'INFO' -Message ('Режим предварительного просмотра (-WhatIf): найдено файлов для проверки — {0} (пропущено ссылок: {1}, ошибок доступа: {2}).' -f $filesToScan.Count, $skippedReparse, $accessErrors)
+        $arcPreviewCount = 0
+        foreach ($f in $filesToScan) {
+            if ($searchArchivesEnabled -and (Test-IsArchiveFileName -FileName $f.Name)) {
+                $arcPreviewCount++
+            }
+        }
+        Write-Log -Level 'INFO' -Message ('Режим предварительного просмотра (-WhatIf): найдено объектов для проверки — {0} (из них архивов: {1}; пропущено ссылок: {2}, ошибок доступа: {3}).' -f $filesToScan.Count, $arcPreviewCount, $skippedReparse, $accessErrors)
         if (-not [string]::IsNullOrWhiteSpace($resolvedOutputPath)) {
             Write-Log -Level 'INFO' -Message ('Режим предварительного просмотра (-WhatIf): файл отчёта "{0}" (формат: {1}) НЕ создавался.' -f $resolvedOutputPath, $resolvedOutputFormat)
         }
         $previewCap = [Math]::Min($filesToScan.Count, 20)
         for ($idx = 0; $idx -lt $previewCap; $idx++) {
-            [Console]::Out.WriteLine(('  [WHATIF] Будет проверен файл: {0}' -f $filesToScan[$idx].FullName))
+            $itemObj = $filesToScan[$idx]
+            if ($searchArchivesEnabled -and (Test-IsArchiveFileName -FileName $itemObj.Name)) {
+                [Console]::Out.WriteLine(('  [WHATIF] Будет проверен архив: {0}' -f $itemObj.FullName))
+            }
+            else {
+                [Console]::Out.WriteLine(('  [WHATIF] Будет проверен файл:  {0}' -f $itemObj.FullName))
+            }
         }
         if ($filesToScan.Count -gt $previewCap) {
-            [Console]::Out.WriteLine(('  [WHATIF] ... и ещё {0} файл(ов).' -f ($filesToScan.Count - $previewCap)))
+            [Console]::Out.WriteLine(('  [WHATIF] ... и ещё {0} объект(ов).' -f ($filesToScan.Count - $previewCap)))
         }
         $exitCode = 0
         exit $exitCode
     }
 
-    # 9. Потоковое сканирование файлов
-    $allResults = New-Object System.Collections.Generic.List[object]
-    $reportLines = New-Object System.Collections.Generic.List[string]
+    # 9. Потоковое сканирование файлов и архивов
+    $searchConfig = @{
+        Query                  = $Query
+        CompiledRegex          = $compiledRegex
+        StringComparison       = $stringComparison
+        Encoding               = $resolvedEncoding
+        IncludeBinary          = $IncludeBinary.IsPresent
+        MaxFileSizeBytes       = $effectiveMaxFileSizeBytes
+        MaxArchiveDepth        = $effectiveMaxArchiveDepth
+        MaxArchiveExtractMB    = $maxArchiveExtractParsed.Value
+        MaxArchiveExtractBytes = $effectiveMaxArchiveExtractBytes
+        SevenZipExe            = $resolvedSevenZipExe
+        ContextLines           = $effectiveContextLines
+        MaxMatches             = $effectiveMaxMatches
+        MaxPreview             = $effectiveMaxPreview
+        FilesOnly              = $FilesOnly.IsPresent
+        InnerIncludePatterns   = $innerIncludeList.ToArray()
+        ExcludePatterns        = $excludeList.ToArray()
+    }
+
+    $searchState = @{
+        AllResults            = (New-Object System.Collections.Generic.List[object])
+        ReportLines           = (New-Object System.Collections.Generic.List[string])
+        ScannedFiles          = 0
+        ScannedArchiveFiles   = 0
+        ArchivesInspected     = 0
+        SkippedArchives       = 0
+        MatchedFiles          = 0
+        TotalMatches          = 0
+        SkippedBinary         = 0
+        SkippedTooLarge       = 0
+        SkippedReparse        = $skippedReparse
+        ReadErrors            = 0
+        LimitReached          = $false
+        WarnedMissingSevenZip = $false
+    }
 
     $headerLines = @(
         '================================================================================',
         ' РЕЗУЛЬТАТЫ ПОИСКА В ФАЙЛАХ',
         '================================================================================',
         (' Искомое значение: "{0}" ({1}, {2})' -f $Query, $searchModeDesc, $caseDesc),
-        (' Путь поиска:      {0}' -f ($resolvedTargets -join '; ')),
+        (' Путь поиска:      {0} (поиск в архивах: {1})' -f ($resolvedTargets -join '; '), $archiveModeDesc),
         '--------------------------------------------------------------------------------'
     )
     foreach ($hl in $headerLines) {
-        $reportLines.Add($hl)
+        $searchState.ReportLines.Add($hl)
         [Console]::Out.WriteLine($hl)
     }
 
-    $scannedFilesCount = 0
-    $matchedFilesCount = 0
-    $totalMatchesCount = 0
-    $skippedBinaryCount = 0
-    $skippedTooLargeCount = 0
-    $readErrorCount = 0
-    $limitReached = $false
-
     foreach ($fileInfo in $filesToScan) {
-        if ($limitReached) {
+        if ($searchState.LimitReached) {
             break
         }
 
+        if ($searchArchivesEnabled -and (Test-IsArchiveFileName -FileName $fileInfo.Name)) {
+            Search-ArchiveFile `
+                -ArchiveFilePath $fileInfo.FullName `
+                -RootArchivePath $fileInfo.FullName `
+                -DisplayPrefix $fileInfo.FullName `
+                -EntryPrefix '' `
+                -CurrentDepth 1 `
+                -Config $searchConfig `
+                -State $searchState
+            continue
+        }
+
         if ($effectiveMaxFileSizeBytes -gt 0 -and $fileInfo.Length -gt $effectiveMaxFileSizeBytes) {
-            $skippedTooLargeCount++
+            $searchState.SkippedTooLarge++
             Write-Log -Level 'DEBUG' -Message ('Пропущен слишком большой файл ({0} байт > лимит {1} МБ): "{2}"' -f $fileInfo.Length, $maxSizeParsed.Value, $fileInfo.FullName)
             continue
         }
 
         $fileStream = $null
-        $streamReader = $null
         try {
             $fileStream = New-Object System.IO.FileStream(
                 $fileInfo.FullName,
@@ -1474,126 +2453,20 @@ try {
                 [System.IO.FileAccess]::Read,
                 ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
             )
-
-            $inspection = Get-FileInspectionResult -Stream $fileStream -RequestedEncoding $resolvedEncoding -AllowBinary $IncludeBinary.IsPresent
-            if ($inspection.IsBinary) {
-                $skippedBinaryCount++
-                Write-Log -Level 'DEBUG' -Message ('Пропущен бинарный файл: "{0}"' -f $fileInfo.FullName)
-                continue
-            }
-
-            $scannedFilesCount++
-            $streamReader = New-Object System.IO.StreamReader($fileStream, $inspection.Encoding, $true)
-
-            $fileMatches = New-Object System.Collections.Generic.List[object]
-            $fileDisplayBlocks = New-Object System.Collections.Generic.List[string]
-            $beforeQueue = New-Object System.Collections.Generic.Queue[object]
-            $lastPrintedLineNum = 0
-            $afterRemaining = 0
-            $lineNumber = 0
-            $fileMatchOccurrences = 0
-
-            while ($null -ne ($line = $streamReader.ReadLine())) {
-                $lineNumber++
-                $hits = Find-MatchesInLine -LineText $line -SearchQuery $Query -CompiledRegex $compiledRegex -StringComparison $stringComparison
-
-                if ($hits.Count -gt 0) {
-                    $columns = New-Object System.Collections.Generic.List[int]
-                    $matchedValues = New-Object System.Collections.Generic.List[string]
-                    foreach ($h in $hits) {
-                        $columns.Add([int]$h.Column)
-                        $matchedValues.Add([string]$h.Value)
-                    }
-
-                    $previewText = Format-LinePreview -LineText $line -FirstMatchColumn $columns[0] -MaxPreviewLength $effectiveMaxPreview
-
-                    $matchObj = [pscustomobject]@{
-                        FilePath   = $fileInfo.FullName
-                        LineNumber = $lineNumber
-                        Columns    = $columns.ToArray()
-                        MatchCount = $hits.Count
-                        Matches    = $matchedValues.ToArray()
-                        LineText   = $previewText
-                    }
-
-                    $fileMatches.Add($matchObj)
-                    $allResults.Add($matchObj)
-                    $fileMatchOccurrences += $hits.Count
-                    $totalMatchesCount += $hits.Count
-
-                    if (-not $FilesOnly.IsPresent) {
-                        # Вывод строк контекста ДО совпадения
-                        if ($effectiveContextLines -gt 0 -and $beforeQueue.Count -gt 0) {
-                            foreach ($ctxItem in $beforeQueue) {
-                                if ($ctxItem.LineNumber -gt $lastPrintedLineNum) {
-                                    $ctxPreview = Format-LinePreview -LineText $ctxItem.Text -FirstMatchColumn 1 -MaxPreviewLength $effectiveMaxPreview
-                                    $fileDisplayBlocks.Add(('    [контекст] Строка {0}: {1}' -f $ctxItem.LineNumber, $ctxPreview))
-                                    $lastPrintedLineNum = $ctxItem.LineNumber
-                                }
-                            }
-                        }
-
-                        $posLabel = if ($columns.Count -eq 1) {
-                            'поз. {0}' -f $columns[0]
-                        }
-                        else {
-                            'поз. {0}' -f ($columns -join ', ')
-                        }
-
-                        $fileDisplayBlocks.Add(('  Строка {0}, {1}: {2}' -f $lineNumber, $posLabel, $previewText))
-                        $lastPrintedLineNum = $lineNumber
-                        $afterRemaining = $effectiveContextLines
-                    }
-
-                    if ($effectiveMaxMatches -gt 0 -and $totalMatchesCount -ge $effectiveMaxMatches) {
-                        $limitReached = $true
-                        break
-                    }
-                }
-                elseif ($afterRemaining -gt 0 -and -not $FilesOnly.IsPresent) {
-                    if ($lineNumber -gt $lastPrintedLineNum) {
-                        $ctxPreview = Format-LinePreview -LineText $line -FirstMatchColumn 1 -MaxPreviewLength $effectiveMaxPreview
-                        $fileDisplayBlocks.Add(('    [контекст] Строка {0}: {1}' -f $lineNumber, $ctxPreview))
-                        $lastPrintedLineNum = $lineNumber
-                    }
-                    $afterRemaining--
-                }
-
-                if ($effectiveContextLines -gt 0) {
-                    $beforeQueue.Enqueue([pscustomobject]@{ LineNumber = $lineNumber; Text = $line })
-                    while ($beforeQueue.Count -gt $effectiveContextLines) {
-                        $null = $beforeQueue.Dequeue()
-                    }
-                }
-            }
-
-            if ($fileMatches.Count -gt 0) {
-                $matchedFilesCount++
-                $fileHeader = ''
-                $reportLines.Add($fileHeader)
-                [Console]::Out.WriteLine($fileHeader)
-
-                $fileTitle = '[ФАЙЛ #{0}] {1} (совпадений: {2}, строк: {3})' -f $matchedFilesCount, $fileInfo.FullName, $fileMatchOccurrences, $fileMatches.Count
-                $reportLines.Add($fileTitle)
-                [Console]::Out.WriteLine($fileTitle)
-
-                if (-not $FilesOnly.IsPresent) {
-                    foreach ($dispLine in $fileDisplayBlocks) {
-                        $reportLines.Add($dispLine)
-                        [Console]::Out.WriteLine($dispLine)
-                    }
-                }
-            }
+            Search-ReadableStream `
+                -Stream $fileStream `
+                -DisplayPath $fileInfo.FullName `
+                -ArchivePath '' `
+                -ArchiveEntry '' `
+                -Config $searchConfig `
+                -State $searchState
         }
         catch {
-            $readErrorCount++
+            $searchState.ReadErrors++
             Write-Log -Level 'WARNING' -Message ('Не удалось прочитать файл "{0}": {1}' -f $fileInfo.FullName, $_.Exception.Message)
         }
         finally {
-            if ($null -ne $streamReader) {
-                $streamReader.Dispose()
-            }
-            elseif ($null -ne $fileStream) {
+            if ($null -ne $fileStream) {
                 $fileStream.Dispose()
             }
         }
@@ -1602,10 +2475,10 @@ try {
     $stopwatch.Stop()
     $elapsedSec = [Math]::Round($stopwatch.Elapsed.TotalSeconds, 2)
 
-    if ($totalMatchesCount -eq 0) {
+    if ($searchState.TotalMatches -eq 0) {
         $noMatchLine = ' Совпадений не найдено.'
-        $reportLines.Add('')
-        $reportLines.Add($noMatchLine)
+        $searchState.ReportLines.Add('')
+        $searchState.ReportLines.Add($noMatchLine)
         [Console]::Out.WriteLine('')
         [Console]::Out.WriteLine($noMatchLine)
     }
@@ -1613,37 +2486,37 @@ try {
     $footerLines = New-Object System.Collections.Generic.List[string]
     $footerLines.Add('')
     $footerLines.Add('--------------------------------------------------------------------------------')
-    $footerLines.Add((' ИТОГО: найдено совпадений — {0} (в файлах: {1}); просканировано файлов — {2}.' -f $totalMatchesCount, $matchedFilesCount, $scannedFilesCount))
-    $footerLines.Add((' Пропущено: бинарных — {0}, крупных — {1}, ссылок — {2}; ошибок чтения/доступа — {3}.' -f $skippedBinaryCount, $skippedTooLargeCount, $skippedReparse, ($readErrorCount + $accessErrors)))
-    if ($limitReached) {
+    $footerLines.Add((' ИТОГО: найдено совпадений — {0} (в файлах: {1}); просканировано файлов — {2} (внутри архивов: {3}; проверено архивов: {4}).' -f $searchState.TotalMatches, $searchState.MatchedFiles, $searchState.ScannedFiles, $searchState.ScannedArchiveFiles, $searchState.ArchivesInspected))
+    $footerLines.Add((' Пропущено: бинарных — {0}, крупных — {1}, архивов — {2}, ссылок — {3}; ошибок чтения/доступа — {4}.' -f $searchState.SkippedBinary, $searchState.SkippedTooLarge, $searchState.SkippedArchives, $searchState.SkippedReparse, ($searchState.ReadErrors + $accessErrors)))
+    if ($searchState.LimitReached) {
         $footerLines.Add((' ВНИМАНИЕ: достигнут лимит -MaxMatches ({0}), сканирование остановлено досрочно.' -f $effectiveMaxMatches))
     }
     $footerLines.Add((' Время выполнения: {0} сек.' -f $elapsedSec.ToString('0.00', $script:InvariantCulture)))
     $footerLines.Add('================================================================================')
 
     foreach ($fl in $footerLines) {
-        $reportLines.Add($fl)
+        $searchState.ReportLines.Add($fl)
         [Console]::Out.WriteLine($fl)
     }
 
-    Write-Log -Level 'INFO' -Message ('Поиск завершён: совпадений={0}, файлов с совпадениями={1}, просканировано={2}, бинарных пропущено={3}, крупных пропущено={4}, ошибок={5}, время={6} сек.' -f $totalMatchesCount, $matchedFilesCount, $scannedFilesCount, $skippedBinaryCount, $skippedTooLargeCount, ($readErrorCount + $accessErrors), $elapsedSec.ToString('0.00', $script:InvariantCulture))
+    Write-Log -Level 'INFO' -Message ('Поиск завершён: совпадений={0}, файлов с совпадениями={1}, просканировано={2} (в архивах={3}, архивов={4}), пропущено(бин/крупн/арх)={5}/{6}/{7}, ошибок={8}, время={9} сек.' -f $searchState.TotalMatches, $searchState.MatchedFiles, $searchState.ScannedFiles, $searchState.ScannedArchiveFiles, $searchState.ArchivesInspected, $searchState.SkippedBinary, $searchState.SkippedTooLarge, $searchState.SkippedArchives, ($searchState.ReadErrors + $accessErrors), $elapsedSec.ToString('0.00', $script:InvariantCulture))
 
     # 10. Сохранение отчёта в файл (если задан -OutputPath)
     if (-not [string]::IsNullOrWhiteSpace($resolvedOutputPath)) {
         if ($PSCmdlet.ShouldProcess($resolvedOutputPath, ('Сохранение результатов поиска в формате {0}' -f $resolvedOutputFormat))) {
-            Write-SearchReportFile -TargetPath $resolvedOutputPath -FormatMode $resolvedOutputFormat -Results $allResults -TextLines $reportLines.ToArray()
+            Write-SearchReportFile -TargetPath $resolvedOutputPath -FormatMode $resolvedOutputFormat -Results $searchState.AllResults -TextLines $searchState.ReportLines.ToArray()
             Write-Log -Level 'INFO' -Message ('Отчёт успешно сохранён: "{0}" (формат: {1}).' -f $resolvedOutputPath, $resolvedOutputFormat)
         }
     }
 
     # 11. Передача объектов в конвейер (если указан -PassThru)
     if ($PassThru.IsPresent) {
-        foreach ($resItem in $allResults) {
+        foreach ($resItem in $searchState.AllResults) {
             Write-Output $resItem
         }
     }
 
-    if ($FailOnNoMatch.IsPresent -and $totalMatchesCount -eq 0) {
+    if ($FailOnNoMatch.IsPresent -and $searchState.TotalMatches -eq 0) {
         Write-Log -Level 'WARNING' -Message 'Ключ -FailOnNoMatch активен и совпадений не найдено: завершение с кодом 1.'
         $exitCode = 1
     }
@@ -1655,6 +2528,10 @@ catch {
     }
 }
 finally {
+    if (-not [string]::IsNullOrWhiteSpace($script:ArchiveTempRoot) -and (Test-Path -LiteralPath $script:ArchiveTempRoot -PathType Container)) {
+        Remove-Item -LiteralPath $script:ArchiveTempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
     if ($null -ne $mutex) {
         if ($hasMutexHandle) {
             try {

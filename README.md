@@ -70,7 +70,7 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\dev\
 # Архивация папки с сортировкой в подпапку по текущей дате (или -DateAsName для имени архива как дата)
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\dev\ShellKit\windows\powershell\Archive-FoldersTo7z.ps1" -SourcePath "C:\Projects\SiteA" -DestinationDir "D:\Backups" -SortByDate
 
-# Поиск значения (подстроки, включая слитные слова) в файлах указанной папки
+# Поиск значения (подстроки, включая слитные слова) в файлах и внутри архивов указанной папки
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\dev\ShellKit\windows\powershell\Search-TextInFiles.ps1" -Path "C:\Data\Docs" -Query "Андрей"
 ```
 

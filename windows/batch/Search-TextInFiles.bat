@@ -20,6 +20,10 @@ REM   --whole-word / --word / -WholeWord
 REM   --regex / -Regex
 REM   --encoding / -Encoding <Auto|UTF8|Windows1251|OEM866|Unicode|BigEndianUnicode|ASCII>
 REM   --include-binary / -IncludeBinary
+REM   --skip-archives / --no-archives / -SkipArchives
+REM   --max-archive-depth / -MaxArchiveDepth <1..10>
+REM   --max-archive-mb / -MaxArchiveExtractMB <N>
+REM   --7z / -SevenZipPath <path_to_7z.exe>
 REM   --max-size-mb / -MaxFileSizeMB <N>
 REM   --context / --context-lines / -ContextLines <0..20>
 REM   --max-matches / --limit / -MaxMatches <N>
@@ -63,6 +67,9 @@ set "SEARCH_QUERY="
 set "INCLUDE_MASK="
 set "EXCLUDE_MASK="
 set "ENC_MODE="
+set "MAX_ARC_DEPTH="
+set "MAX_ARC_MB="
+set "SEVENZIP_PATH="
 set "MAX_SIZE_MB="
 set "CTX_LINES="
 set "MAX_MATCHES="
@@ -104,6 +111,15 @@ if /I "%CUR_ARG%"=="-Exclude"             goto :opt_exclude
 
 if /I "%CUR_ARG%"=="--encoding"           goto :opt_encoding
 if /I "%CUR_ARG%"=="-Encoding"            goto :opt_encoding
+
+if /I "%CUR_ARG%"=="--max-archive-depth"  goto :opt_max_arc_depth
+if /I "%CUR_ARG%"=="-MaxArchiveDepth"     goto :opt_max_arc_depth
+
+if /I "%CUR_ARG%"=="--max-archive-mb"     goto :opt_max_arc_mb
+if /I "%CUR_ARG%"=="-MaxArchiveExtractMB" goto :opt_max_arc_mb
+
+if /I "%CUR_ARG%"=="--7z"                 goto :opt_7z
+if /I "%CUR_ARG%"=="-SevenZipPath"        goto :opt_7z
 
 if /I "%CUR_ARG%"=="--max-size-mb"        goto :opt_max_size
 if /I "%CUR_ARG%"=="-MaxFileSizeMB"       goto :opt_max_size
@@ -155,6 +171,10 @@ if /I "%CUR_ARG%"=="--regex"           ( set "SWITCH_ARGS=!SWITCH_ARGS! -Regex" 
 if /I "%CUR_ARG%"=="-Regex"            ( set "SWITCH_ARGS=!SWITCH_ARGS! -Regex" & set "IS_SWITCH=1" )
 if /I "%CUR_ARG%"=="--include-binary"  ( set "SWITCH_ARGS=!SWITCH_ARGS! -IncludeBinary" & set "IS_SWITCH=1" )
 if /I "%CUR_ARG%"=="-IncludeBinary"    ( set "SWITCH_ARGS=!SWITCH_ARGS! -IncludeBinary" & set "IS_SWITCH=1" )
+if /I "%CUR_ARG%"=="--skip-archives"   ( set "SWITCH_ARGS=!SWITCH_ARGS! -SkipArchives" & set "IS_SWITCH=1" )
+if /I "%CUR_ARG%"=="--no-archives"     ( set "SWITCH_ARGS=!SWITCH_ARGS! -SkipArchives" & set "IS_SWITCH=1" )
+if /I "%CUR_ARG%"=="-SkipArchives"     ( set "SWITCH_ARGS=!SWITCH_ARGS! -SkipArchives" & set "IS_SWITCH=1" )
+if /I "%CUR_ARG%"=="-NoArchives"       ( set "SWITCH_ARGS=!SWITCH_ARGS! -SkipArchives" & set "IS_SWITCH=1" )
 if /I "%CUR_ARG%"=="--files-only"      ( set "SWITCH_ARGS=!SWITCH_ARGS! -FilesOnly" & set "IS_SWITCH=1" )
 if /I "%CUR_ARG%"=="-FilesOnly"        ( set "SWITCH_ARGS=!SWITCH_ARGS! -FilesOnly" & set "IS_SWITCH=1" )
 if /I "%CUR_ARG%"=="--force"           ( set "SWITCH_ARGS=!SWITCH_ARGS! -Force" & set "IS_SWITCH=1" )
@@ -226,6 +246,36 @@ if ""%2""=="""" (
     endlocal & exit /b 6
 )
 set "ENC_MODE=%~2"
+shift
+shift
+goto :parse_loop
+
+:opt_max_arc_depth
+if ""%2""=="""" (
+    echo [ERROR] Option %CUR_ARG% requires a value [1..10]. >&2
+    endlocal & exit /b 6
+)
+set "MAX_ARC_DEPTH=%~2"
+shift
+shift
+goto :parse_loop
+
+:opt_max_arc_mb
+if ""%2""=="""" (
+    echo [ERROR] Option %CUR_ARG% requires a value [max uncompressed archive size in MB]. >&2
+    endlocal & exit /b 6
+)
+set "MAX_ARC_MB=%~2"
+shift
+shift
+goto :parse_loop
+
+:opt_7z
+if ""%2""=="""" (
+    echo [ERROR] Option %CUR_ARG% requires a value [path to 7z.exe]. >&2
+    endlocal & exit /b 6
+)
+set "SEVENZIP_PATH=%~2"
 shift
 shift
 goto :parse_loop
@@ -348,6 +398,9 @@ set "OPT_ARGS="
 if not "%INCLUDE_MASK%"==""  set "OPT_ARGS=!OPT_ARGS! -Include "%INCLUDE_MASK%""
 if not "%EXCLUDE_MASK%"==""  set "OPT_ARGS=!OPT_ARGS! -Exclude "%EXCLUDE_MASK%""
 if not "%ENC_MODE%"==""      set "OPT_ARGS=!OPT_ARGS! -Encoding "%ENC_MODE%""
+if not "%MAX_ARC_DEPTH%"=="" set "OPT_ARGS=!OPT_ARGS! -MaxArchiveDepth %MAX_ARC_DEPTH%"
+if not "%MAX_ARC_MB%"==""    set "OPT_ARGS=!OPT_ARGS! -MaxArchiveExtractMB %MAX_ARC_MB%"
+if not "%SEVENZIP_PATH%"=="" set "OPT_ARGS=!OPT_ARGS! -SevenZipPath "%SEVENZIP_PATH%""
 if not "%MAX_SIZE_MB%"==""   set "OPT_ARGS=!OPT_ARGS! -MaxFileSizeMB %MAX_SIZE_MB%"
 if not "%CTX_LINES%"==""     set "OPT_ARGS=!OPT_ARGS! -ContextLines %CTX_LINES%"
 if not "%MAX_MATCHES%"==""   set "OPT_ARGS=!OPT_ARGS! -MaxMatches %MAX_MATCHES%"
