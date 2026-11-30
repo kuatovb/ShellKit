@@ -11,6 +11,7 @@ description: >-
 - Keep utilities small and self-contained; only split packages when complexity genuinely warrants it.
 - Handle every error explicitly (`if err != nil`); never discard errors from `Close()` on writable files or archives.
 - Use `context.WithTimeout` and `signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)` for graceful termination.
+- For file-processing CLIs, render an ASCII spinner, percentage bar (`[############--------]`), and processed file counter to `os.Stderr` only when attached to a TTY (throttled ~100ms), support `--no-progress`, keep `os.Stdout` and log files clean, and finalize/clear the progress line via `defer`.
 
 ## 2. Verification & Cross-Compilation
 - Format and vet: `go fmt ./... && go vet ./...`

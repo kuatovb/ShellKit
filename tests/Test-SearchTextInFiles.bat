@@ -340,6 +340,38 @@ if "!ARC_ALL_OK!"=="1" (
     set /a FAIL_COUNT+=1
 )
 
+REM ----------------------------------------------------------------------------
+REM Step 13. Test console progress output, --no-progress flag, and clean log file
+REM ----------------------------------------------------------------------------
+echo.
+echo [STEP 13] Testing console progress output, --no-progress flag, and clean log file...
+set "SPROG_ERR_ON=%TEST_WORK_DIR%\progress_on.err"
+set "SPROG_ERR_OFF=%TEST_WORK_DIR%\progress_off.err"
+set "SPROG_LOG=%TEST_WORK_DIR%\progress_clean.log"
+
+call "%BAT_WRAPPER%" "%DATA_DIR%" "AlphaToken" --log "%SPROG_LOG%" 2> "%SPROG_ERR_ON%" >nul
+set "SPRC1=!ERRORLEVEL!"
+call "%BAT_WRAPPER%" "%DATA_DIR%" "AlphaToken" --no-progress 2> "%SPROG_ERR_OFF%" >nul
+set "SPRC2=!ERRORLEVEL!"
+
+set "SPROG_OK=1"
+if not "!SPRC1!"=="0" set "SPROG_OK=0"
+if not "!SPRC2!"=="0" set "SPROG_OK=0"
+findstr /C:"[####################] 100%%" "%SPROG_ERR_ON%" >nul
+if not "!ERRORLEVEL!"=="0" set "SPROG_OK=0"
+findstr /C:"[####################] 100%%" "%SPROG_ERR_OFF%" >nul
+if "!ERRORLEVEL!"=="0" set "SPROG_OK=0"
+findstr /C:"[####################]" "%SPROG_LOG%" >nul
+if "!ERRORLEVEL!"=="0" set "SPROG_OK=0"
+
+if "!SPROG_OK!"=="1" (
+    echo [PASS] Progress bar shown by default, suppressed by --no-progress, and excluded from log file
+    set /a PASS_COUNT+=1
+) else (
+    echo [FAIL] Progress test failed [SPRC1=!SPRC1! SPRC2=!SPRC2!]
+    set /a FAIL_COUNT+=1
+)
+
 echo.
 echo ======================================================================
 echo [TEST SUITE SUMMARY] PASSED: !PASS_COUNT!   FAILED: !FAIL_COUNT!

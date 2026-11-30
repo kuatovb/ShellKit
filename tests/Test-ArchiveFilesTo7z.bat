@@ -462,6 +462,40 @@ if "!FLOG_OK!"=="1" (
     set /a FAIL_COUNT+=1
 )
 
+REM ----------------------------------------------------------------------------
+REM Step 21. Test console progress output, --no-progress flag, and clean log file
+REM ----------------------------------------------------------------------------
+echo.
+echo [STEP 21] Testing console progress output, --no-progress flag, and clean log file...
+set "PROG_OUT_DIR=%SORT_OUT_DIR%\progress_test"
+set "PROG_ERR_ON=%TEST_WORK_DIR%\progress_on.err"
+set "PROG_ERR_OFF=%TEST_WORK_DIR%\progress_off.err"
+set "PROG_LOG=%TEST_WORK_DIR%\progress_clean.log"
+mkdir "%PROG_OUT_DIR%" 2>nul
+
+call "%BAT_WRAPPER%" "%SRC_DIR%" "%PROG_OUT_DIR%\on" "xml" --log "%PROG_LOG%" 2> "%PROG_ERR_ON%"
+set "PRC1=!ERRORLEVEL!"
+call "%BAT_WRAPPER%" "%SRC_DIR%" "%PROG_OUT_DIR%\off" "xml" --no-progress 2> "%PROG_ERR_OFF%"
+set "PRC2=!ERRORLEVEL!"
+
+set "PROG_OK=1"
+if not "!PRC1!"=="0" set "PROG_OK=0"
+if not "!PRC2!"=="0" set "PROG_OK=0"
+findstr /C:"[####################] 100%%" "%PROG_ERR_ON%" >nul
+if not "!ERRORLEVEL!"=="0" set "PROG_OK=0"
+findstr /C:"[####################] 100%%" "%PROG_ERR_OFF%" >nul
+if "!ERRORLEVEL!"=="0" set "PROG_OK=0"
+findstr /C:"[####################]" "%PROG_LOG%" >nul
+if "!ERRORLEVEL!"=="0" set "PROG_OK=0"
+
+if "!PROG_OK!"=="1" (
+    echo [PASS] Progress bar shown by default, suppressed by --no-progress, and excluded from log file
+    set /a PASS_COUNT+=1
+) else (
+    echo [FAIL] Progress test failed [PRC1=!PRC1! PRC2=!PRC2!]
+    set /a FAIL_COUNT+=1
+)
+
 echo.
 echo ======================================================================
 echo [TEST SUMMARY] Passed: !PASS_COUNT! ^| Failed: !FAIL_COUNT!

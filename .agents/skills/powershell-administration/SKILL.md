@@ -12,6 +12,10 @@ description: >-
 - Use `[System.IO.FileShare]::ReadWrite` when reading files that may be locked by running Windows services.
 - For UTF-8 log output compatible across PS 5.1 and PS 7+, use `Add-Content -Encoding UTF8` or `[System.IO.File]::AppendAllText`.
 - In `Write-Log`, write console output with `[Console]::Out.WriteLine` / `[Console]::Error.WriteLine` (instead of `Write-Output`) so log lines never pollute function return pipelines, and support the project logging flags (`-LogPath`, `-LogSplit None|Day|Hour`, `-LogMode Append|Overwrite`, `-LogRetentionDays`).
+- For file, folder, and archive operations, implement ASCII console progress (`| / - \`, `[############--------]  60%`, `Файлов: X/N`) with `-NoProgress`:
+  - Check interactive console availability safely (wrap `[Console]::WindowWidth` in `try/catch`, detect redirected output/error streams so Task Scheduler and piped runs never throw handle errors or emit `\r` garbage).
+  - Throttle redraws (~80-100 ms via `[System.Diagnostics.Stopwatch]`), always render start/stage-change/100%, never write progress to `-LogPath` or `Write-Output`, clear the inline progress line before any `Write-Log` or stdout output, and clean up in `finally`.
+  - When invoking `7z.exe`, prefer asynchronous `System.Diagnostics.Process` with `-bsp1` to parse live percentage progress while animating the spinner.
 
 ## 2. Mandatory Structure
 1. `[CmdletBinding(SupportsShouldProcess = $true)]` and `param()` block with `[ValidateNotNullOrEmpty()]`.

@@ -452,6 +452,38 @@ if "!LOG_ALL_OK!"=="1" (
     set /a FAIL_COUNT+=1
 )
 
+REM ----------------------------------------------------------------------------
+REM Step 22. Test console progress output, --no-progress flag, and clean log file
+REM ----------------------------------------------------------------------------
+echo.
+echo [STEP 22] Testing console progress output, --no-progress flag, and clean log file...
+set "FPROG_ERR_ON=%TEST_WORK_DIR%\progress_on.err"
+set "FPROG_ERR_OFF=%TEST_WORK_DIR%\progress_off.err"
+set "FPROG_LOG=%TEST_WORK_DIR%\progress_clean.log"
+
+call "%BAT_WRAPPER%" "%SRC_ROOT%\OtherDir" "%OUT_DIR%\prog_on" --log "%FPROG_LOG%" 2> "%FPROG_ERR_ON%"
+set "FPRC1=!ERRORLEVEL!"
+call "%BAT_WRAPPER%" "%SRC_ROOT%\OtherDir" "%OUT_DIR%\prog_off" --no-progress 2> "%FPROG_ERR_OFF%"
+set "FPRC2=!ERRORLEVEL!"
+
+set "FPROG_OK=1"
+if not "!FPRC1!"=="0" set "FPROG_OK=0"
+if not "!FPRC2!"=="0" set "FPROG_OK=0"
+findstr /C:"[####################] 100%%" "%FPROG_ERR_ON%" >nul
+if not "!ERRORLEVEL!"=="0" set "FPROG_OK=0"
+findstr /C:"[####################] 100%%" "%FPROG_ERR_OFF%" >nul
+if "!ERRORLEVEL!"=="0" set "FPROG_OK=0"
+findstr /C:"[####################]" "%FPROG_LOG%" >nul
+if "!ERRORLEVEL!"=="0" set "FPROG_OK=0"
+
+if "!FPROG_OK!"=="1" (
+    echo [PASS] Progress bar shown by default, suppressed by --no-progress, and excluded from log file
+    set /a PASS_COUNT+=1
+) else (
+    echo [FAIL] Progress test failed [FPRC1=!FPRC1! FPRC2=!FPRC2!]
+    set /a FAIL_COUNT+=1
+)
+
 echo.
 echo ======================================================================
 echo [TEST SUITE SUMMARY] PASSED: !PASS_COUNT!   FAILED: !FAIL_COUNT!

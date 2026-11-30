@@ -24,6 +24,7 @@ description: >-
 - Pass `--` before positional file paths (`rm -f -- "$target"`, `cp -- "$src" "$dst"`) to prevent leading-dash injection.
 - Never use `eval`.
 - Support `--dry-run` for destructive or bulk file operations.
+- For file-processing scripts, display an ASCII spinner, percentage bar (`[############--------]`), and processed file counter (`Files: X/N`) to `stderr` when `[ -t 2 ]` is true, support `--no-progress`, throttle redraws, avoid polluting log files or `stdout`, and clear/finalize the progress line in the `trap` cleanup handler.
 
 ## 3. Verification Steps
 - Syntax check: `bash -n script.sh` (or `sh -n script.sh`).

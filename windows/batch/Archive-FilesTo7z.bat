@@ -32,7 +32,7 @@ REM   --log-mode / -LogMode <Append|Overwrite>
 REM   --log-overwrite / --log-clear
 REM   --log-retention / --log-retention-days / -LogRetentionDays <N>
 REM   --force | --update | --whatif | --delete | --remove-source |
-REM   --force-delete | --update-delete
+REM   --force-delete | --update-delete | --no-progress
 REM Exit Codes:
 REM   0    - Success (or --help / --whatif)
 REM   1..6 - Error codes from Archive-FilesTo7z.ps1
@@ -132,6 +132,8 @@ if /I "%CUR_ARG%"=="--update-delete" ( set "EXTRA_ARGS=!EXTRA_ARGS! -Update -Rem
 if /I "%CUR_ARG%"=="--keep"          ( set "IS_MODE_FLAG=1" )
 if /I "%CUR_ARG%"=="--log-overwrite" ( set "LOG_MODE=Overwrite" & set "IS_MODE_FLAG=1" )
 if /I "%CUR_ARG%"=="--log-clear"     ( set "LOG_MODE=Overwrite" & set "IS_MODE_FLAG=1" )
+if /I "%CUR_ARG%"=="--no-progress"   ( set "EXTRA_ARGS=!EXTRA_ARGS! -NoProgress" & set "IS_MODE_FLAG=1" )
+if /I "%CUR_ARG%"=="-NoProgress"     ( set "EXTRA_ARGS=!EXTRA_ARGS! -NoProgress" & set "IS_MODE_FLAG=1" )
 
 if "!IS_MODE_FLAG!"=="1" (
     if "!POS_IDX!"=="4" set /a POS_IDX+=1

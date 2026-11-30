@@ -24,6 +24,7 @@ description: >-
   )
   ```
 - When running from Windows Task Scheduler or automated pipelines, never leave interactive `pause` commands unless behind an explicit flag.
+- In BAT wrappers around file-processing scripts, forward `--no-progress` / `-NoProgress` to the underlying script so automated jobs can disable console progress animation when needed.
 
 ## 2. Windows Services & Task Scheduler
 - Check service existence and current state before starting/stopping.

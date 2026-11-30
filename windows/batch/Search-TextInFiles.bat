@@ -33,6 +33,7 @@ REM   --output / --out / -OutputPath <file>
 REM   --format / -OutputFormat <Text|CSV|JSON>
 REM   --force / -Force
 REM   --fail-on-no-match / -FailOnNoMatch
+REM   --no-progress / -NoProgress
 REM   --whatif / --dry-run / -WhatIf
 REM   --log / -LogPath <file>
 REM   --log-split / --log-period / -LogSplit <None|Day|Hour>
@@ -186,6 +187,8 @@ if /I "%CUR_ARG%"=="--dry-run"         ( set "SWITCH_ARGS=!SWITCH_ARGS! -WhatIf"
 if /I "%CUR_ARG%"=="-WhatIf"           ( set "SWITCH_ARGS=!SWITCH_ARGS! -WhatIf" & set "IS_SWITCH=1" )
 if /I "%CUR_ARG%"=="--log-overwrite"   ( set "LOG_MODE=Overwrite" & set "IS_SWITCH=1" )
 if /I "%CUR_ARG%"=="--log-clear"       ( set "LOG_MODE=Overwrite" & set "IS_SWITCH=1" )
+if /I "%CUR_ARG%"=="--no-progress"     ( set "SWITCH_ARGS=!SWITCH_ARGS! -NoProgress" & set "IS_SWITCH=1" )
+if /I "%CUR_ARG%"=="-NoProgress"       ( set "SWITCH_ARGS=!SWITCH_ARGS! -NoProgress" & set "IS_SWITCH=1" )
 
 if "!IS_SWITCH!"=="1" (
     shift

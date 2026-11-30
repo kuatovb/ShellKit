@@ -36,6 +36,7 @@
                           - сохранение отчёта в файл (-OutputPath, форматы Text / CSV / JSON) с защитой от перезаписи
                             (-Force), блокировкой мьютексом и поддержкой -WhatIf (Dry Run);
                           - передачу структурированных объектов в конвейер PowerShell (-PassThru);
+                          - консольную анимацию с прогрессом в процентах и счётчиком обработанных файлов (-NoProgress для отключения);
                           - стандартное логирование ShellKit (-LogPath, -LogSplit None|Day|Hour,
                             -LogMode Append|Overwrite, -LogRetentionDays) и встроенную справку (-Help).
     Поддерживаемая ОС:  Windows 10 / 11, Windows Server 2016 / 2019 / 2022 / 2025
@@ -182,7 +183,10 @@ param(
 
     [Parameter(Mandatory = $false, HelpMessage = 'Удалять старые лог-файлы этой задачи старше N дней (0 или не задано — не удалять).')]
     [Alias('LogMaxAgeDays', 'LogKeepDays', 'KeepLogDays')]
-    [object]$LogRetentionDays = $null
+    [object]$LogRetentionDays = $null,
+
+    [Parameter(Mandatory = $false, HelpMessage = 'Отключить консольную анимацию, счётчик файлов и шкалу прогресса в процентах.')]
+    [switch]$NoProgress
 )
 
 Set-StrictMode -Version Latest
@@ -218,6 +222,19 @@ $script:ResolvedLogSplit = 'None'
 $script:ResolvedLogMode = 'Append'
 $script:EffectiveLogRetentionDays = 0
 $script:ArchiveTempRoot = $null
+$script:ProgressState = @{
+    Enabled                = $true
+    IsInteractive          = $false
+    SpinnerFrames          = @('|', '/', '-', '\')
+    SpinnerIndex           = 0
+    LastRenderedLength     = 0
+    HasActiveInlineLine    = $false
+    ThrottleMs             = 85
+    Stopwatch              = [System.Diagnostics.Stopwatch]::StartNew()
+    LastRenderMs           = -1000L
+    LastNonInteractiveStep = -1
+    LastNonInteractiveKey  = ''
+}
 
 $script:SupportedArchiveExtensions = @(
     '.zip',
@@ -267,7 +284,7 @@ function Show-ConsoleHelp {
       [-OutputPath <файл> [-OutputFormat <Text|CSV|JSON>] [-Force]]
       [-FailOnNoMatch] [-PassThru]
       [-LogPath <путь>] [-LogSplit <None|Day|Hour>] [-LogMode <Append|Overwrite>]
-      [-LogRetentionDays <N>] [-WhatIf]
+      [-LogRetentionDays <N>] [-NoProgress] [-WhatIf]
 
   .\Search-TextInFiles.ps1 -Help
 
@@ -280,7 +297,7 @@ function Show-ConsoleHelp {
       [--max-size-mb <МБ>] [--context <N>]
       [--max-matches <N>] [--max-preview <N>] [--files-only]
       [--output <файл>] [--format <Text|CSV|JSON>] [--force]
-      [--fail-on-no-match] [--whatif | --dry-run]
+      [--fail-on-no-match] [--no-progress] [--whatif | --dry-run]
       [--log <путь>] [--log-split <none|day|hour>]
       [--log-mode <append|overwrite> | --log-overwrite] [--log-retention <N>]
 
@@ -325,6 +342,7 @@ function Show-ConsoleHelp {
   -LogSplit (-LogPeriod)     Деление логов по времени: None (по умолч.), Day, Hour.
   -LogMode (-LogWriteMode)   Режим записи лога при старте: Append (по умолч.) или Overwrite.
   -LogRetentionDays          Удалять старые логи этой задачи старше N дней (0 — выкл.).
+  -NoProgress                Отключить консольную анимацию, счётчик файлов и шкалу прогресса.
   -WhatIf                    Режим Dry Run: показать список файлов и архивов для проверки
                              без чтения, без распаковки и без записи на диск.
 
@@ -550,6 +568,280 @@ function Initialize-FileLogging {
     }
 }
 
+function Initialize-ConsoleProgress {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [bool]$DisableProgress
+    )
+
+    $script:ProgressState.Enabled = -not $DisableProgress
+    $script:ProgressState.IsInteractive = $false
+    $script:ProgressState.HasActiveInlineLine = $false
+    $script:ProgressState.LastRenderedLength = 0
+    $script:ProgressState.LastRenderMs = -1000L
+    $script:ProgressState.LastNonInteractiveStep = -1
+    $script:ProgressState.LastNonInteractiveKey = ''
+
+    if (-not $script:ProgressState.Enabled) {
+        return
+    }
+
+    try {
+        if (-not [Console]::IsErrorRedirected) {
+            $winWidth = [Console]::WindowWidth
+            if ($winWidth -gt 0) {
+                $script:ProgressState.IsInteractive = $true
+            }
+        }
+    }
+    catch {
+        $script:ProgressState.IsInteractive = $false
+    }
+}
+
+function Get-SafeConsoleWidth {
+    [CmdletBinding()]
+    param()
+
+    try {
+        $w = [Console]::WindowWidth
+        if ($w -ge 40) {
+            return $w
+        }
+    }
+    catch {
+        # Fallback for redirected or headless hosts
+    }
+    return 100
+}
+
+function Format-ProgressBarAscii {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [int]$Percent,
+
+        [Parameter(Mandatory = $false)]
+        [int]$Width = 20
+    )
+
+    $clamped = [Math]::Max(0, [Math]::Min(100, $Percent))
+    $filled = [int][Math]::Round(($clamped / 100.0) * $Width)
+    if ($filled -gt $Width) { $filled = $Width }
+    $empty = $Width - $filled
+    return ('[{0}{1}]' -f ('#' * $filled), ('-' * $empty))
+}
+
+function Format-TruncatedProgressLine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Text,
+
+        [Parameter(Mandatory = $true)]
+        [int]$MaxLength
+    )
+
+    if ($MaxLength -lt 10 -or $Text.Length -le $MaxLength) {
+        return $Text
+    }
+    return ($Text.Substring(0, $MaxLength - 3) + '...')
+}
+
+function Clear-ConsoleProgress {
+    [CmdletBinding()]
+    param()
+
+    if (-not $script:ProgressState.HasActiveInlineLine) {
+        return
+    }
+
+    if ($script:ProgressState.IsInteractive) {
+        try {
+            $clearLen = [Math]::Max(1, $script:ProgressState.LastRenderedLength)
+            [Console]::Error.Write(("`r" + (' ' * $clearLen) + "`r"))
+        }
+        catch {
+            # Игнорируем ошибку консоли при завершении
+        }
+    }
+
+    $script:ProgressState.HasActiveInlineLine = $false
+    $script:ProgressState.LastRenderedLength = 0
+}
+
+function Write-ConsoleProgress {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Stage,
+
+        [Parameter(Mandatory = $true)]
+        [int]$Processed,
+
+        [Parameter(Mandatory = $false)]
+        [int]$Total = -1,
+
+        [Parameter(Mandatory = $false)]
+        [int]$Percent = -1,
+
+        [Parameter(Mandatory = $false)]
+        [string]$Detail = '',
+
+        [Parameter(Mandatory = $false)]
+        [string]$ExtraCounter = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$ForceRender
+    )
+
+    if (-not $script:ProgressState.Enabled) {
+        return
+    }
+
+    $effectivePct = $Percent
+    if ($effectivePct -lt 0 -and $Total -gt 0) {
+        $effectivePct = [int][Math]::Floor(($Processed * 100.0) / $Total)
+    }
+    if ($effectivePct -gt 100) { $effectivePct = 100 }
+
+    $nowMs = $script:ProgressState.Stopwatch.ElapsedMilliseconds
+    if (-not $ForceRender.IsPresent -and ($nowMs - $script:ProgressState.LastRenderMs) -lt $script:ProgressState.ThrottleMs) {
+        return
+    }
+    $script:ProgressState.LastRenderMs = $nowMs
+
+    $frames = $script:ProgressState.SpinnerFrames
+    $spinner = $frames[$script:ProgressState.SpinnerIndex % $frames.Count]
+    $script:ProgressState.SpinnerIndex++
+
+    $extraSuffix = if ([string]::IsNullOrWhiteSpace($ExtraCounter)) { '' } else { ' ({0})' -f $ExtraCounter }
+    $detailPart = if ([string]::IsNullOrWhiteSpace($Detail)) { $Stage } else { '{0}: {1}' -f $Stage, $Detail }
+
+    if ($effectivePct -ge 0) {
+        $bar = Format-ProgressBarAscii -Percent $effectivePct -Width 20
+        $counterPart = if ($Total -ge 0) {
+            'Файлов: {0}/{1}{2}' -f $Processed, $Total, $extraSuffix
+        }
+        else {
+            'Файлов: {0}{1}' -f $Processed, $extraSuffix
+        }
+        $line = '[{0}] {1} {2,3}% | {3} | {4}' -f $spinner, $bar, $effectivePct, $counterPart, $detailPart
+    }
+    else {
+        $line = '[{0}] {1}... Найдено: {2}{3}' -f $spinner, $Stage, $Processed, $extraSuffix
+        if (-not [string]::IsNullOrWhiteSpace($Detail)) {
+            $line = '{0} | {1}' -f $line, $Detail
+        }
+    }
+
+    if ($script:ProgressState.IsInteractive) {
+        $maxLen = (Get-SafeConsoleWidth) - 1
+        $clipped = Format-TruncatedProgressLine -Text $line -MaxLength $maxLen
+        $padLen = [Math]::Max(0, $script:ProgressState.LastRenderedLength - $clipped.Length)
+        try {
+            [Console]::Error.Write(("`r" + $clipped + (' ' * $padLen)))
+            $script:ProgressState.LastRenderedLength = $clipped.Length
+            $script:ProgressState.HasActiveInlineLine = $true
+        }
+        catch {
+            $script:ProgressState.IsInteractive = $false
+        }
+    }
+    else {
+        $stageKey = '{0}|{1}' -f $Stage, $Total
+        $bucket = if ($effectivePct -ge 0) { [int][Math]::Floor($effectivePct / 25) * 25 } else { 0 }
+        $shouldEmit = ($stageKey -ne $script:ProgressState.LastNonInteractiveKey) -or
+                      ($effectivePct -ge 0 -and $bucket -gt $script:ProgressState.LastNonInteractiveStep)
+        if ($shouldEmit) {
+            $script:ProgressState.LastNonInteractiveKey = $stageKey
+            $script:ProgressState.LastNonInteractiveStep = $bucket
+            try {
+                [Console]::Error.WriteLine($line)
+            }
+            catch {
+                # Игнорируем ошибку записи при закрытом потоке
+            }
+        }
+    }
+}
+
+function Complete-ConsoleProgress {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Stage,
+
+        [Parameter(Mandatory = $true)]
+        [int]$Processed,
+
+        [Parameter(Mandatory = $false)]
+        [int]$Total = -1,
+
+        [Parameter(Mandatory = $false)]
+        [string]$Detail = '',
+
+        [Parameter(Mandatory = $false)]
+        [string]$ExtraCounter = ''
+    )
+
+    if (-not $script:ProgressState.Enabled) {
+        return
+    }
+
+    $extraSuffix = if ([string]::IsNullOrWhiteSpace($ExtraCounter)) { '' } else { ' ({0})' -f $ExtraCounter }
+    $detailPart = if ([string]::IsNullOrWhiteSpace($Detail)) { $Stage } else { '{0}: {1}' -f $Stage, $Detail }
+    $bar = Format-ProgressBarAscii -Percent 100 -Width 20
+
+    if ($Total -ge 0) {
+        $line = '[OK] {0} 100% | Файлов: {1}/{2}{3} | {4}' -f $bar, $Processed, $Total, $extraSuffix, $detailPart
+    }
+    else {
+        $line = '[OK] {0} 100% | Файлов: {1}{2} | {3}' -f $bar, $Processed, $extraSuffix, $detailPart
+    }
+
+    if ($script:ProgressState.IsInteractive) {
+        $maxLen = (Get-SafeConsoleWidth) - 1
+        $clipped = Format-TruncatedProgressLine -Text $line -MaxLength $maxLen
+        $padLen = [Math]::Max(0, $script:ProgressState.LastRenderedLength - $clipped.Length)
+        try {
+            [Console]::Error.WriteLine(("`r" + $clipped + (' ' * $padLen)))
+        }
+        catch {
+            # Игнорируем ошибку записи
+        }
+        $script:ProgressState.HasActiveInlineLine = $false
+        $script:ProgressState.LastRenderedLength = 0
+    }
+    else {
+        try {
+            [Console]::Error.WriteLine($line)
+        }
+        catch {
+            # Игнорируем ошибку записи
+        }
+    }
+
+    $script:ProgressState.LastNonInteractiveKey = ''
+    $script:ProgressState.LastNonInteractiveStep = -1
+}
+
+function Format-SearchProgressExtra {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [hashtable]$State
+    )
+
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ($State.ScannedArchiveFiles -gt 0) {
+        $parts.Add(('в архивах: {0}' -f $State.ScannedArchiveFiles))
+    }
+    $parts.Add(('совп.: {0}' -f $State.TotalMatches))
+    return ($parts.ToArray() -join ', ')
+}
+
 function Write-Log {
     [CmdletBinding()]
     param(
@@ -564,6 +856,8 @@ function Write-Log {
     if ($Level -eq 'DEBUG' -and $VerbosePreference -eq 'SilentlyContinue' -and $DebugPreference -eq 'SilentlyContinue') {
         return
     }
+
+    Clear-ConsoleProgress
 
     $now = Get-Date
     $timestamp = $now.ToString('yyyy-MM-dd HH:mm:ss')
@@ -1233,6 +1527,7 @@ function Search-ReadableStream {
         }
 
         if ($fileMatches.Count -gt 0) {
+            Clear-ConsoleProgress
             $State.MatchedFiles++
             $State.ReportLines.Add('')
             [Console]::Out.WriteLine('')
@@ -1456,6 +1751,7 @@ function Search-ZipArchiveStream {
                 }
 
                 $totalArchiveReadBytes += $memStream.Length
+                Write-ConsoleProgress -Stage 'Поиск в архиве' -Processed $State.ProcessedTopObjects -Total $State.TotalTopObjects -Detail $cleanEntryPath -ExtraCounter (Format-SearchProgressExtra -State $State)
                 Search-ReadableStream `
                     -Stream $memStream `
                     -DisplayPath $entryDisplayPath `
@@ -1668,6 +1964,7 @@ function Search-SevenZipArchiveFile {
 
             $fs = $null
             try {
+                Write-ConsoleProgress -Stage 'Поиск в архиве' -Processed $State.ProcessedTopObjects -Total $State.TotalTopObjects -Detail $relPath -ExtraCounter (Format-SearchProgressExtra -State $State)
                 $fs = New-Object System.IO.FileStream(
                     $exFile.FullName,
                     [System.IO.FileMode]::Open,
@@ -1827,6 +2124,8 @@ function Get-FilesToSearch {
     $hasArchiveSpecificInclude = ($null -ne $ArchiveIncludePatterns -and $ArchiveIncludePatterns.Count -gt 0)
     $hasExclude = ($null -ne $ExcludePatterns -and $ExcludePatterns.Count -gt 0)
 
+    Write-ConsoleProgress -Stage 'Поиск файлов' -Processed 0 -Detail ($TargetPaths[0]) -ForceRender
+
     foreach ($rawTarget in $TargetPaths) {
         $fullTarget = [System.IO.Path]::GetFullPath($rawTarget)
 
@@ -1851,6 +2150,7 @@ function Get-FilesToSearch {
             }
             if ($seenPaths.Add($fi.FullName)) {
                 $discoveredFiles.Add($fi)
+                Write-ConsoleProgress -Stage 'Поиск файлов' -Processed $discoveredFiles.Count -Detail $fi.Name
             }
             continue
         }
@@ -1861,6 +2161,7 @@ function Get-FilesToSearch {
 
         while ($dirStack.Count -gt 0) {
             $currentDir = $dirStack.Pop()
+            Write-ConsoleProgress -Stage 'Поиск файлов' -Processed $discoveredFiles.Count -Detail $currentDir.FullName
 
             $filesInDir = @()
             try {
@@ -1895,6 +2196,7 @@ function Get-FilesToSearch {
 
                 if ($seenPaths.Add($fileInfo.FullName)) {
                     $discoveredFiles.Add($fileInfo)
+                    Write-ConsoleProgress -Stage 'Поиск файлов' -Processed $discoveredFiles.Count -Detail $fileInfo.Name
                 }
             }
 
@@ -2004,6 +2306,8 @@ if ($Help.IsPresent) {
     Show-ConsoleHelp
     exit 0
 }
+
+Initialize-ConsoleProgress -DisableProgress $NoProgress.IsPresent
 
 $exitCode = 0
 $mutex = $null
@@ -2342,6 +2646,7 @@ try {
             $filesToScan.Add($cf)
         }
     }
+    Complete-ConsoleProgress -Stage 'Поиск файлов' -Processed $filesToScan.Count -Total $filesToScan.Count -Detail ('объектов к проверке: {0}' -f $filesToScan.Count)
 
     # Режим предварительного просмотра (-WhatIf / Dry Run)
     if ($WhatIfPreference) {
@@ -2395,6 +2700,8 @@ try {
     $searchState = @{
         AllResults            = (New-Object System.Collections.Generic.List[object])
         ReportLines           = (New-Object System.Collections.Generic.List[string])
+        TotalTopObjects       = $filesToScan.Count
+        ProcessedTopObjects   = 0
         ScannedFiles          = 0
         ScannedArchiveFiles   = 0
         ArchivesInspected     = 0
@@ -2417,9 +2724,14 @@ try {
         (' Путь поиска:      {0} (поиск в архивах: {1})' -f ($resolvedTargets -join '; '), $archiveModeDesc),
         '--------------------------------------------------------------------------------'
     )
+    Clear-ConsoleProgress
     foreach ($hl in $headerLines) {
         $searchState.ReportLines.Add($hl)
         [Console]::Out.WriteLine($hl)
+    }
+
+    if ($filesToScan.Count -gt 0) {
+        Write-ConsoleProgress -Stage 'Поиск' -Processed 0 -Total $filesToScan.Count -Detail $filesToScan[0].Name -ExtraCounter (Format-SearchProgressExtra -State $searchState) -ForceRender
     }
 
     foreach ($fileInfo in $filesToScan) {
@@ -2428,6 +2740,7 @@ try {
         }
 
         if ($searchArchivesEnabled -and (Test-IsArchiveFileName -FileName $fileInfo.Name)) {
+            Write-ConsoleProgress -Stage 'Поиск в архиве' -Processed $searchState.ProcessedTopObjects -Total $searchState.TotalTopObjects -Detail $fileInfo.Name -ExtraCounter (Format-SearchProgressExtra -State $searchState)
             Search-ArchiveFile `
                 -ArchiveFilePath $fileInfo.FullName `
                 -RootArchivePath $fileInfo.FullName `
@@ -2436,12 +2749,16 @@ try {
                 -CurrentDepth 1 `
                 -Config $searchConfig `
                 -State $searchState
+            $searchState.ProcessedTopObjects++
+            Write-ConsoleProgress -Stage 'Поиск' -Processed $searchState.ProcessedTopObjects -Total $searchState.TotalTopObjects -Detail $fileInfo.Name -ExtraCounter (Format-SearchProgressExtra -State $searchState)
             continue
         }
 
         if ($effectiveMaxFileSizeBytes -gt 0 -and $fileInfo.Length -gt $effectiveMaxFileSizeBytes) {
             $searchState.SkippedTooLarge++
             Write-Log -Level 'DEBUG' -Message ('Пропущен слишком большой файл ({0} байт > лимит {1} МБ): "{2}"' -f $fileInfo.Length, $maxSizeParsed.Value, $fileInfo.FullName)
+            $searchState.ProcessedTopObjects++
+            Write-ConsoleProgress -Stage 'Поиск' -Processed $searchState.ProcessedTopObjects -Total $searchState.TotalTopObjects -Detail $fileInfo.Name -ExtraCounter (Format-SearchProgressExtra -State $searchState)
             continue
         }
 
@@ -2470,7 +2787,12 @@ try {
                 $fileStream.Dispose()
             }
         }
+
+        $searchState.ProcessedTopObjects++
+        Write-ConsoleProgress -Stage 'Поиск' -Processed $searchState.ProcessedTopObjects -Total $searchState.TotalTopObjects -Detail $fileInfo.Name -ExtraCounter (Format-SearchProgressExtra -State $searchState)
     }
+
+    Complete-ConsoleProgress -Stage 'Поиск' -Processed $searchState.ProcessedTopObjects -Total $searchState.TotalTopObjects -Detail 'завершено' -ExtraCounter (Format-SearchProgressExtra -State $searchState)
 
     $stopwatch.Stop()
     $elapsedSec = [Math]::Round($stopwatch.Elapsed.TotalSeconds, 2)
@@ -2528,6 +2850,8 @@ catch {
     }
 }
 finally {
+    Clear-ConsoleProgress
+
     if (-not [string]::IsNullOrWhiteSpace($script:ArchiveTempRoot) -and (Test-Path -LiteralPath $script:ArchiveTempRoot -PathType Container)) {
         Remove-Item -LiteralPath $script:ArchiveTempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }

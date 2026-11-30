@@ -17,7 +17,8 @@
                           - выбор формата архива (-ArchiveType) и проверку допустимой степени сжатия (-CompressionLevel)
                             с подсказками [ПОДСКАЗКА];
                           - безопасное чтение заблокированных файлов, проверку целостности (7z t), защиту от перезаписи,
-                            удаление исходных файлов после проверки (-RemoveSource), гибкое логирование
+                            удаление исходных файлов после проверки (-RemoveSource), консольную анимацию с прогрессом
+                            в процентах и счётчиком файлов (-NoProgress для отключения), гибкое логирование
                             (-LogPath, -LogSplit None|Day|Hour, -LogMode Append|Overwrite, -LogRetentionDays) и вывод справки (-Help).
     Поддерживаемая ОС:  Windows 10 / 11, Windows Server 2016 / 2019 / 2022 / 2025
                         (Windows PowerShell 5.1 и PowerShell 7+).
@@ -129,7 +130,10 @@ param(
 
     [Parameter(Mandatory = $false, HelpMessage = 'Задержка между попытками чтения в миллисекундах.')]
     [ValidateRange(100, 10000)]
-    [int]$RetryDelayMs = 500
+    [int]$RetryDelayMs = 500,
+
+    [Parameter(Mandatory = $false, HelpMessage = 'Отключить консольную анимацию, счётчик файлов и шкалу прогресса в процентах.')]
+    [switch]$NoProgress
 )
 
 Set-StrictMode -Version Latest
@@ -141,6 +145,19 @@ $script:ResolvedLogPath = $null
 $script:ResolvedLogSplit = 'None'
 $script:ResolvedLogMode = 'Append'
 $script:EffectiveLogRetentionDays = 0
+$script:ProgressState = @{
+    Enabled                = $true
+    IsInteractive          = $false
+    SpinnerFrames          = @('|', '/', '-', '\')
+    SpinnerIndex           = 0
+    LastRenderedLength     = 0
+    HasActiveInlineLine    = $false
+    ThrottleMs             = 85
+    Stopwatch              = [System.Diagnostics.Stopwatch]::StartNew()
+    LastRenderMs           = -1000L
+    LastNonInteractiveStep = -1
+    LastNonInteractiveKey  = ''
+}
 
 # Спецификация форматов архивов и допустимых для них степеней сжатия в 7-Zip
 $script:ArchiveFormatSpecs = [ordered]@{
@@ -269,7 +286,7 @@ function Show-ConsoleHelp {
       [-ArchiveName <префикс>] [-DateFormat <формат>]
       [-RemoveSource] [-Update | -Force]
       [-LogPath <путь>] [-LogSplit <None|Day|Hour>] [-LogMode <Append|Overwrite>]
-      [-LogRetentionDays <N>] [-WhatIf]
+      [-LogRetentionDays <N>] [-NoProgress] [-WhatIf]
 
   .\Archive-FilesTo7z.ps1 -Help
 
@@ -279,7 +296,7 @@ function Show-ConsoleHelp {
       [--name <префикс>] [--date-format <формат>]
       [--log <путь>] [--log-split <none|day|hour>]
       [--log-mode <append|overwrite> | --log-overwrite] [--log-retention <N>]
-      [--force|--update|--whatif|--delete]
+      [--no-progress] [--force|--update|--whatif|--delete]
 
   Archive-FilesTo7z.bat "SourcePath" ["DestinationDir"] ["FileFilter"] [CompressionLevel] [Mode] ["LogPath"] ["ArchiveType"] [--delete] [SortBy] [ArchiveName] [DateFormat] [FolderSortBy]
   Archive-FilesTo7z.bat --help
@@ -324,6 +341,7 @@ function Show-ConsoleHelp {
                                Overwrite — очистить файл лога и записать с нуля
   -LogRetentionDays          Удалять старые лог-файлы этой задачи старше N дней
   (-LogKeepDays)             (0 или не указано — автоудаление выключено, по умолчанию).
+  -NoProgress                Отключить консольную анимацию, счётчик файлов и шкалу прогресса.
   -WhatIf                    Режим предварительного просмотра (Dry Run) без записи на диск.
 
 ПОДДЕРЖИВАЕМЫЕ ТИПЫ АРХИВОВ И ДОПУСТИМЫЕ СТЕПЕНИ СЖАТИЯ:
@@ -569,6 +587,448 @@ function Initialize-FileLogging {
     }
 }
 
+function Initialize-ConsoleProgress {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [bool]$DisableProgress
+    )
+
+    $script:ProgressState.Enabled = -not $DisableProgress
+    $script:ProgressState.IsInteractive = $false
+    $script:ProgressState.HasActiveInlineLine = $false
+    $script:ProgressState.LastRenderedLength = 0
+    $script:ProgressState.LastRenderMs = -1000L
+    $script:ProgressState.LastNonInteractiveStep = -1
+    $script:ProgressState.LastNonInteractiveKey = ''
+
+    if (-not $script:ProgressState.Enabled) {
+        return
+    }
+
+    try {
+        if (-not [Console]::IsErrorRedirected) {
+            $winWidth = [Console]::WindowWidth
+            if ($winWidth -gt 0) {
+                $script:ProgressState.IsInteractive = $true
+            }
+        }
+    }
+    catch {
+        $script:ProgressState.IsInteractive = $false
+    }
+}
+
+function Get-SafeConsoleWidth {
+    [CmdletBinding()]
+    param()
+
+    try {
+        $w = [Console]::WindowWidth
+        if ($w -ge 40) {
+            return $w
+        }
+    }
+    catch {
+        # Fallback for redirected or headless hosts
+    }
+    return 100
+}
+
+function Format-ProgressBarAscii {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [int]$Percent,
+
+        [Parameter(Mandatory = $false)]
+        [int]$Width = 20
+    )
+
+    $clamped = [Math]::Max(0, [Math]::Min(100, $Percent))
+    $filled = [int][Math]::Round(($clamped / 100.0) * $Width)
+    if ($filled -gt $Width) { $filled = $Width }
+    $empty = $Width - $filled
+    return ('[{0}{1}]' -f ('#' * $filled), ('-' * $empty))
+}
+
+function Format-TruncatedProgressLine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Text,
+
+        [Parameter(Mandatory = $true)]
+        [int]$MaxLength
+    )
+
+    if ($MaxLength -lt 10 -or $Text.Length -le $MaxLength) {
+        return $Text
+    }
+    return ($Text.Substring(0, $MaxLength - 3) + '...')
+}
+
+function Clear-ConsoleProgress {
+    [CmdletBinding()]
+    param()
+
+    if (-not $script:ProgressState.HasActiveInlineLine) {
+        return
+    }
+
+    if ($script:ProgressState.IsInteractive) {
+        try {
+            $clearLen = [Math]::Max(1, $script:ProgressState.LastRenderedLength)
+            [Console]::Error.Write(("`r" + (' ' * $clearLen) + "`r"))
+        }
+        catch {
+            # Игнорируем ошибку консоли при завершении
+        }
+    }
+
+    $script:ProgressState.HasActiveInlineLine = $false
+    $script:ProgressState.LastRenderedLength = 0
+}
+
+function Write-ConsoleProgress {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Stage,
+
+        [Parameter(Mandatory = $true)]
+        [int]$Processed,
+
+        [Parameter(Mandatory = $false)]
+        [int]$Total = -1,
+
+        [Parameter(Mandatory = $false)]
+        [int]$Percent = -1,
+
+        [Parameter(Mandatory = $false)]
+        [string]$Detail = '',
+
+        [Parameter(Mandatory = $false)]
+        [string]$ExtraCounter = '',
+
+        [Parameter(Mandatory = $false)]
+        [switch]$ForceRender
+    )
+
+    if (-not $script:ProgressState.Enabled) {
+        return
+    }
+
+    $effectivePct = $Percent
+    if ($effectivePct -lt 0 -and $Total -gt 0) {
+        $effectivePct = [int][Math]::Floor(($Processed * 100.0) / $Total)
+    }
+    if ($effectivePct -gt 100) { $effectivePct = 100 }
+
+    $nowMs = $script:ProgressState.Stopwatch.ElapsedMilliseconds
+    if (-not $ForceRender.IsPresent -and ($nowMs - $script:ProgressState.LastRenderMs) -lt $script:ProgressState.ThrottleMs) {
+        return
+    }
+    $script:ProgressState.LastRenderMs = $nowMs
+
+    $frames = $script:ProgressState.SpinnerFrames
+    $spinner = $frames[$script:ProgressState.SpinnerIndex % $frames.Count]
+    $script:ProgressState.SpinnerIndex++
+
+    $extraSuffix = if ([string]::IsNullOrWhiteSpace($ExtraCounter)) { '' } else { ' ({0})' -f $ExtraCounter }
+    $detailPart = if ([string]::IsNullOrWhiteSpace($Detail)) { $Stage } else { '{0}: {1}' -f $Stage, $Detail }
+
+    if ($effectivePct -ge 0) {
+        $bar = Format-ProgressBarAscii -Percent $effectivePct -Width 20
+        $counterPart = if ($Total -ge 0) {
+            'Файлов: {0}/{1}{2}' -f $Processed, $Total, $extraSuffix
+        }
+        else {
+            'Файлов: {0}{1}' -f $Processed, $extraSuffix
+        }
+        $line = '[{0}] {1} {2,3}% | {3} | {4}' -f $spinner, $bar, $effectivePct, $counterPart, $detailPart
+    }
+    else {
+        $line = '[{0}] {1}... Найдено: {2}{3}' -f $spinner, $Stage, $Processed, $extraSuffix
+        if (-not [string]::IsNullOrWhiteSpace($Detail)) {
+            $line = '{0} | {1}' -f $line, $Detail
+        }
+    }
+
+    if ($script:ProgressState.IsInteractive) {
+        $maxLen = (Get-SafeConsoleWidth) - 1
+        $clipped = Format-TruncatedProgressLine -Text $line -MaxLength $maxLen
+        $padLen = [Math]::Max(0, $script:ProgressState.LastRenderedLength - $clipped.Length)
+        try {
+            [Console]::Error.Write(("`r" + $clipped + (' ' * $padLen)))
+            $script:ProgressState.LastRenderedLength = $clipped.Length
+            $script:ProgressState.HasActiveInlineLine = $true
+        }
+        catch {
+            $script:ProgressState.IsInteractive = $false
+        }
+    }
+    else {
+        # Неинтерактивный режим (перенаправление / Task Scheduler): выводим аккуратные контрольные отметки без \r
+        $stageKey = '{0}|{1}' -f $Stage, $Total
+        $bucket = if ($effectivePct -ge 0) { [int][Math]::Floor($effectivePct / 25) * 25 } else { 0 }
+        $shouldEmit = ($stageKey -ne $script:ProgressState.LastNonInteractiveKey) -or
+                      ($effectivePct -ge 0 -and $bucket -gt $script:ProgressState.LastNonInteractiveStep)
+        if ($shouldEmit) {
+            $script:ProgressState.LastNonInteractiveKey = $stageKey
+            $script:ProgressState.LastNonInteractiveStep = $bucket
+            try {
+                [Console]::Error.WriteLine($line)
+            }
+            catch {
+                # Игнорируем ошибку записи при закрытом потоке
+            }
+        }
+    }
+}
+
+function Complete-ConsoleProgress {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Stage,
+
+        [Parameter(Mandatory = $true)]
+        [int]$Processed,
+
+        [Parameter(Mandatory = $false)]
+        [int]$Total = -1,
+
+        [Parameter(Mandatory = $false)]
+        [string]$Detail = '',
+
+        [Parameter(Mandatory = $false)]
+        [string]$ExtraCounter = ''
+    )
+
+    if (-not $script:ProgressState.Enabled) {
+        return
+    }
+
+    $extraSuffix = if ([string]::IsNullOrWhiteSpace($ExtraCounter)) { '' } else { ' ({0})' -f $ExtraCounter }
+    $detailPart = if ([string]::IsNullOrWhiteSpace($Detail)) { $Stage } else { '{0}: {1}' -f $Stage, $Detail }
+    $bar = Format-ProgressBarAscii -Percent 100 -Width 20
+
+    if ($Total -ge 0) {
+        $line = '[OK] {0} 100% | Файлов: {1}/{2}{3} | {4}' -f $bar, $Processed, $Total, $extraSuffix, $detailPart
+    }
+    else {
+        $line = '[OK] {0} 100% | Файлов: {1}{2} | {3}' -f $bar, $Processed, $extraSuffix, $detailPart
+    }
+
+    if ($script:ProgressState.IsInteractive) {
+        $maxLen = (Get-SafeConsoleWidth) - 1
+        $clipped = Format-TruncatedProgressLine -Text $line -MaxLength $maxLen
+        $padLen = [Math]::Max(0, $script:ProgressState.LastRenderedLength - $clipped.Length)
+        try {
+            [Console]::Error.WriteLine(("`r" + $clipped + (' ' * $padLen)))
+        }
+        catch {
+            # Игнорируем ошибку записи
+        }
+        $script:ProgressState.HasActiveInlineLine = $false
+        $script:ProgressState.LastRenderedLength = 0
+    }
+    else {
+        try {
+            [Console]::Error.WriteLine($line)
+        }
+        catch {
+            # Игнорируем ошибку записи
+        }
+    }
+
+    $script:ProgressState.LastNonInteractiveKey = ''
+    $script:ProgressState.LastNonInteractiveStep = -1
+}
+
+function ConvertTo-WindowsArgString {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$Arguments
+    )
+
+    $escaped = New-Object System.Collections.Generic.List[string]
+    foreach ($arg in $Arguments) {
+        if ($null -eq $arg -or $arg.Length -eq 0) {
+            $escaped.Add('""')
+            continue
+        }
+
+        if ($arg -notmatch '[\s"]') {
+            $escaped.Add($arg)
+            continue
+        }
+
+        $sb = New-Object System.Text.StringBuilder
+        $null = $sb.Append('"')
+        $backslashes = 0
+        for ($i = 0; $i -lt $arg.Length; $i++) {
+            $ch = $arg[$i]
+            if ($ch -eq '\') {
+                $backslashes++
+            }
+            elseif ($ch -eq '"') {
+                $null = $sb.Append(('\' * ($backslashes * 2 + 1)))
+                $null = $sb.Append('"')
+                $backslashes = 0
+            }
+            else {
+                if ($backslashes -gt 0) {
+                    $null = $sb.Append(('\' * $backslashes))
+                    $backslashes = 0
+                }
+                $null = $sb.Append($ch)
+            }
+        }
+        if ($backslashes -gt 0) {
+            $null = $sb.Append(('\' * ($backslashes * 2)))
+        }
+        $null = $sb.Append('"')
+        $escaped.Add($sb.ToString())
+    }
+
+    return ($escaped.ToArray() -join ' ')
+}
+
+function Invoke-SevenZipWithProgress {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SevenZipExe,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$Arguments,
+
+        [Parameter(Mandatory = $false)]
+        [string]$WorkingDirectory = '',
+
+        [Parameter(Mandatory = $true)]
+        [string]$Stage,
+
+        [Parameter(Mandatory = $true)]
+        [int]$ProcessedFiles,
+
+        [Parameter(Mandatory = $true)]
+        [int]$TotalFiles,
+
+        [Parameter(Mandatory = $false)]
+        [string]$Detail = '',
+
+        [Parameter(Mandatory = $false)]
+        [string]$ExtraCounter = ''
+    )
+
+    $fullArgs = New-Object System.Collections.Generic.List[string]
+    $bspInjected = $false
+    foreach ($a in $Arguments) {
+        if (-not $bspInjected -and $a -eq '--') {
+            $fullArgs.Add('-bsp1')
+            $bspInjected = $true
+        }
+        $fullArgs.Add($a)
+    }
+    if (-not $bspInjected) {
+        if ($fullArgs.Count -gt 1) {
+            $fullArgs.Insert(1, '-bsp1')
+        }
+        else {
+            $fullArgs.Add('-bsp1')
+        }
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $SevenZipExe
+    $psi.Arguments = ConvertTo-WindowsArgString -Arguments $fullArgs.ToArray()
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
+        $psi.WorkingDirectory = $WorkingDirectory
+    }
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+
+    $stdoutBuilder = New-Object System.Text.StringBuilder
+    $percentRegex = New-Object System.Text.RegularExpressions.Regex('(?:^|[\s\r])(\d{1,3})%', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+    $currentPct = 0
+    $tail = ''
+
+    try {
+        $null = $proc.Start()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $buffer = New-Object char[] 512
+        $readTask = $proc.StandardOutput.ReadAsync($buffer, 0, $buffer.Length)
+
+        Write-ConsoleProgress -Stage $Stage -Processed $ProcessedFiles -Total $TotalFiles -Percent 0 -Detail $Detail -ExtraCounter $ExtraCounter -ForceRender
+
+        while ($true) {
+            if ($readTask.Wait(85)) {
+                $charsRead = $readTask.Result
+                if ($charsRead -le 0) {
+                    break
+                }
+                $chunk = New-Object string($buffer, 0, $charsRead)
+                $null = $stdoutBuilder.Append($chunk)
+
+                $probeText = $tail + $chunk
+                $pctMatches = $percentRegex.Matches($probeText)
+                if ($pctMatches.Count -gt 0) {
+                    $parsedPct = [int]$pctMatches[$pctMatches.Count - 1].Groups[1].Value
+                    if ($parsedPct -ge 0 -and $parsedPct -le 100) {
+                        $currentPct = $parsedPct
+                    }
+                }
+                $tail = if ($probeText.Length -gt 8) { $probeText.Substring($probeText.Length - 8) } else { $probeText }
+
+                Write-ConsoleProgress -Stage $Stage -Processed $ProcessedFiles -Total $TotalFiles -Percent $currentPct -Detail $Detail -ExtraCounter $ExtraCounter
+                $readTask = $proc.StandardOutput.ReadAsync($buffer, 0, $buffer.Length)
+            }
+            else {
+                Write-ConsoleProgress -Stage $Stage -Processed $ProcessedFiles -Total $TotalFiles -Percent $currentPct -Detail $Detail -ExtraCounter $ExtraCounter
+            }
+        }
+
+        $proc.WaitForExit()
+        $exitCodeVal = $proc.ExitCode
+        $stderrText = $stderrTask.GetAwaiter().GetResult()
+        $stdoutText = $stdoutBuilder.ToString()
+
+        if ($exitCodeVal -eq 0) {
+            Complete-ConsoleProgress -Stage $Stage -Processed $ProcessedFiles -Total $TotalFiles -Detail $Detail -ExtraCounter $ExtraCounter
+        }
+        else {
+            Clear-ConsoleProgress
+        }
+
+        $combinedOutput = if ([string]::IsNullOrWhiteSpace($stderrText)) {
+            $stdoutText
+        }
+        elseif ([string]::IsNullOrWhiteSpace($stdoutText)) {
+            $stderrText
+        }
+        else {
+            $stdoutText + [Environment]::NewLine + $stderrText
+        }
+
+        return [PSCustomObject]@{
+            ExitCode = $exitCodeVal
+            Output   = $combinedOutput.Trim()
+        }
+    }
+    finally {
+        $proc.Dispose()
+    }
+}
+
 function Write-Log {
     [CmdletBinding()]
     param(
@@ -583,6 +1043,8 @@ function Write-Log {
     if ($Level -eq 'DEBUG' -and $VerbosePreference -eq 'SilentlyContinue' -and $DebugPreference -eq 'SilentlyContinue') {
         return
     }
+
+    Clear-ConsoleProgress
 
     $now = Get-Date
     $timestamp = $now.ToString('yyyy-MM-dd HH:mm:ss')
@@ -1100,6 +1562,8 @@ if ($Help.IsPresent -or $SourcePath -in @('--help', '-h', '/?', '/help')) {
     exit 0
 }
 
+Initialize-ConsoleProgress -DisableProgress $NoProgress.IsPresent
+
 # 0.0. Валидация параметров логирования (-LogSplit, -LogMode, -LogRetentionDays)
 $resolvedLogSplit = Resolve-LogSplitMode -InputMode $LogSplit
 if ([string]::IsNullOrWhiteSpace($resolvedLogSplit)) {
@@ -1338,16 +1802,24 @@ try {
 
     if ($sourceItem.PSIsContainer) {
         $baseSourceDirectory = $sourceItem.FullName
-        $filesToArchive = @(
-            Get-ChildItem -LiteralPath $sourceItem.FullName -File -Force |
-                Where-Object { $_.Name -like $normalizedFilter }
-        )
+        Write-ConsoleProgress -Stage 'Поиск файлов' -Processed 0 -Detail $sourceItem.FullName -ForceRender
+        $discoveredList = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+        $allDirFiles = @(Get-ChildItem -LiteralPath $sourceItem.FullName -File -Force)
+        foreach ($candFile in $allDirFiles) {
+            if ($candFile.Name -like $normalizedFilter) {
+                $discoveredList.Add($candFile)
+                Write-ConsoleProgress -Stage 'Поиск файлов' -Processed $discoveredList.Count -Detail $candFile.Name
+            }
+        }
+        $filesToArchive = @($discoveredList.ToArray())
 
         if ($filesToArchive.Count -eq 0) {
+            Clear-ConsoleProgress
             Write-Log -Level 'ERROR' -Message ('В каталоге "{0}" не найдено файлов, соответствующих фильтру "{1}".' -f $sourceItem.FullName, $normalizedFilter)
             $exitCode = 2
             exit $exitCode
         }
+        Complete-ConsoleProgress -Stage 'Поиск файлов' -Processed $filesToArchive.Count -Total $filesToArchive.Count -Detail $sourceItem.Name
     }
     else {
         if ($normalizedFilter -ne '*' -and ($sourceItem.Name -notlike $normalizedFilter)) {
@@ -1493,10 +1965,15 @@ try {
     $totalFilesDeleted = 0
     $totalDeleteErrors = 0
 
+    $totalArchivesPlanned = $archivePlans.Count
+    $currentArchiveIdx = 0
+
     foreach ($plan in $archivePlans) {
+        $currentArchiveIdx++
         $planFiles = @($plan.Files)
         $archiveFullPath = $plan.ArchiveFullPath
         $archiveExists = Test-Path -LiteralPath $archiveFullPath -PathType Leaf
+        $archiveExtraCounter = if ($totalArchivesPlanned -gt 1) { 'архив: {0}/{1}' -f $currentArchiveIdx, $totalArchivesPlanned } else { '' }
 
         $fileListPreview = ($planFiles | ForEach-Object { $_.FullName }) -join ', '
         $removeNotice = if ($RemoveSource.IsPresent) { ', с последующим удалением исходных файлов' } else { ', исходные файлы сохраняются' }
@@ -1515,6 +1992,10 @@ try {
 
             # Безопасное копирование файлов в staging-каталог (с сохранением структуры подпапок для -FolderSortBy)
             $stagedRelativePaths = New-Object System.Collections.Generic.List[string]
+            $stagedCount = 0
+            $planTotalFiles = $planFiles.Count
+            Write-ConsoleProgress -Stage 'Подготовка' -Processed 0 -Total $planTotalFiles -Detail $plan.ArchiveFileName -ExtraCounter $archiveExtraCounter -ForceRender
+
             foreach ($fileItem in $planFiles) {
                 $relFolder = Get-RelativeArchiveFolder -FileDate $fileItem.LastWriteTime -FolderSortMode $resolvedFolderSortBy
                 if ([string]::IsNullOrWhiteSpace($relFolder)) {
@@ -1532,7 +2013,10 @@ try {
 
                 $null = Copy-FileWithSharedLockRetry -SourceFile $fileItem -DestinationPath $stagedFilePath -MaxRetries $RetryCount -DelayMs $RetryDelayMs
                 $stagedRelativePaths.Add($stagedRelPath)
+                $stagedCount++
+                Write-ConsoleProgress -Stage 'Подготовка' -Processed $stagedCount -Total $planTotalFiles -Detail $fileItem.Name -ExtraCounter $archiveExtraCounter
             }
+            Complete-ConsoleProgress -Stage 'Подготовка' -Processed $stagedCount -Total $planTotalFiles -Detail $plan.ArchiveFileName -ExtraCounter $archiveExtraCounter
 
             $listFilePath = Join-Path -Path $env:TEMP -ChildPath ('files_list_{0}.txt' -f $runId)
             Write-Utf8NoBomLines -Path $listFilePath -Lines $stagedRelativePaths.ToArray()
@@ -1546,74 +2030,67 @@ try {
             $createOutput = $null
             $createExitCode = 0
 
-            Push-Location -LiteralPath $stagingDir
-            try {
-                if ($useIntermediateTar) {
-                    $intermediateTarName = '{0}.tar' -f $plan.ArchiveBaseName
-                    $intermediateTarPath = Join-Path -Path $stagingDir -ChildPath $intermediateTarName
-                    Write-Log -Level 'INFO' -Message ('Формат "{0}" является однопоточным: предварительная упаковка {1} файлов в промежуточный TAR-пакет...' -f $resolvedArchiveKey, $stagedRelativePaths.Count)
-                    $tarArgs = @('a', '-ttar', '-mx=0', '-scsUTF-8', '-y', $intermediateTarPath, ('@{0}' -f $listFilePath))
-                    $tarOutput = & $sevenZipExe @tarArgs 2>&1
-                    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $intermediateTarPath -PathType Leaf)) {
-                        $errorDetails = ($tarOutput | Out-String).Trim()
-                        Write-Log -Level 'ERROR' -Message ('Ошибка создания промежуточного TAR-пакета: {0}' -f $errorDetails)
-                        $exitCode = 1
-                        exit $exitCode
-                    }
-
-                    $sevenZipArgs = @(
-                        'a',
-                        $typeArg,
-                        $mxArg,
-                        '-ssw',
-                        '-y',
-                        '--',
-                        $tempArchivePath,
-                        $intermediateTarName
-                    )
-                }
-                else {
-                    if (-not $archiveSpec.SingleStream -and $archiveExists -and $Update.IsPresent) {
-                        Write-Log -Level 'INFO' -Message ('Режим -Update: копирование существующего архива "{0}" для безопасного обновления...' -f $archiveFullPath)
-                        Copy-Item -LiteralPath $archiveFullPath -Destination $tempArchivePath -Force
-                        $sevenZipCommand = 'u'
-                    }
-
-                    $sevenZipArgs = @(
-                        $sevenZipCommand,
-                        $typeArg,
-                        $mxArg,
-                        '-ssw',
-                        '-scsUTF-8',
-                        '-y',
-                        $tempArchivePath,
-                        ('@{0}' -f $listFilePath)
-                    )
+            if ($useIntermediateTar) {
+                $intermediateTarName = '{0}.tar' -f $plan.ArchiveBaseName
+                $intermediateTarPath = Join-Path -Path $stagingDir -ChildPath $intermediateTarName
+                Write-Log -Level 'INFO' -Message ('Формат "{0}" является однопоточным: предварительная упаковка {1} файлов в промежуточный TAR-пакет...' -f $resolvedArchiveKey, $stagedRelativePaths.Count)
+                $tarArgs = @('a', '-ttar', '-mx=0', '-scsUTF-8', '-y', $intermediateTarPath, ('@{0}' -f $listFilePath))
+                $tarRes = Invoke-SevenZipWithProgress -SevenZipExe $sevenZipExe -Arguments $tarArgs -WorkingDirectory $stagingDir -Stage 'Упаковка TAR' -ProcessedFiles $planTotalFiles -TotalFiles $planTotalFiles -Detail $intermediateTarName -ExtraCounter $archiveExtraCounter
+                if ($tarRes.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $intermediateTarPath -PathType Leaf)) {
+                    Write-Log -Level 'ERROR' -Message ('Ошибка создания промежуточного TAR-пакета: {0}' -f $tarRes.Output)
+                    $exitCode = 1
+                    exit $exitCode
                 }
 
-                Write-Log -Level 'INFO' -Message ('Архивация ({0}, {1}, {2}, файлов: {3}) в "{4}"...' -f $sevenZipCommand, $typeArg, $mxArg, $planFiles.Count, $archiveFullPath)
-                $createOutput = & $sevenZipExe @sevenZipArgs 2>&1
-                $createExitCode = $LASTEXITCODE
+                $sevenZipArgs = @(
+                    'a',
+                    $typeArg,
+                    $mxArg,
+                    '-ssw',
+                    '-y',
+                    '--',
+                    $tempArchivePath,
+                    $intermediateTarName
+                )
             }
-            finally {
-                Pop-Location
+            else {
+                if (-not $archiveSpec.SingleStream -and $archiveExists -and $Update.IsPresent) {
+                    Write-Log -Level 'INFO' -Message ('Режим -Update: копирование существующего архива "{0}" для безопасного обновления...' -f $archiveFullPath)
+                    Copy-Item -LiteralPath $archiveFullPath -Destination $tempArchivePath -Force
+                    $sevenZipCommand = 'u'
+                }
+
+                $sevenZipArgs = @(
+                    $sevenZipCommand,
+                    $typeArg,
+                    $mxArg,
+                    '-ssw',
+                    '-scsUTF-8',
+                    '-y',
+                    $tempArchivePath,
+                    ('@{0}' -f $listFilePath)
+                )
             }
+
+            Write-Log -Level 'INFO' -Message ('Архивация ({0}, {1}, {2}, файлов: {3}) в "{4}"...' -f $sevenZipCommand, $typeArg, $mxArg, $planFiles.Count, $archiveFullPath)
+            $archiveStageLabel = 'Архивация {0}' -f $resolvedArchiveKey
+            $createRes = Invoke-SevenZipWithProgress -SevenZipExe $sevenZipExe -Arguments $sevenZipArgs -WorkingDirectory $stagingDir -Stage $archiveStageLabel -ProcessedFiles $planTotalFiles -TotalFiles $planTotalFiles -Detail $plan.ArchiveFileName -ExtraCounter $archiveExtraCounter
+            $createOutput = $createRes.Output
+            $createExitCode = $createRes.ExitCode
 
             if ($createExitCode -ne 0 -or -not (Test-Path -LiteralPath $tempArchivePath -PathType Leaf)) {
-                $errorDetails = ($createOutput | Out-String).Trim()
-                Write-Log -Level 'ERROR' -Message ('Ошибка 7-Zip при создании архива (код {0}): {1}' -f $createExitCode, $errorDetails)
+                Write-Log -Level 'ERROR' -Message ('Ошибка 7-Zip при создании архива (код {0}): {1}' -f $createExitCode, $createOutput)
                 $exitCode = 1
                 exit $exitCode
             }
 
             # Проверка целостности созданного архива (7z t)
             Write-Log -Level 'INFO' -Message ('Проверка целостности созданного архива "{0}"...' -f $plan.ArchiveFileName)
-            $testOutput = & $sevenZipExe 't' '-y' '--' $tempArchivePath 2>&1
-            $testExitCode = $LASTEXITCODE
+            $testRes = Invoke-SevenZipWithProgress -SevenZipExe $sevenZipExe -Arguments @('t', '-y', '--', $tempArchivePath) -Stage 'Проверка архива' -ProcessedFiles $planTotalFiles -TotalFiles $planTotalFiles -Detail $plan.ArchiveFileName -ExtraCounter $archiveExtraCounter
+            $testExitCode = $testRes.ExitCode
 
             if ($testExitCode -ne 0) {
-                $errorDetails = ($testOutput | Out-String).Trim()
-                Write-Log -Level 'ERROR' -Message ('Проверка целостности архива завершилась с ошибкой (код {0}): {1}' -f $testExitCode, $errorDetails)
+                Write-Log -Level 'ERROR' -Message ('Проверка целостности архива завершилась с ошибкой (код {0}): {1}' -f $testExitCode, $testRes.Output)
                 $exitCode = 1
                 exit $exitCode
             }
@@ -1651,10 +2128,14 @@ try {
                 Write-Log -Level 'INFO' -Message ('Ключ -RemoveSource активен: удаление заархивированных исходных файлов группы "{0}" ({1} шт.)...' -f $plan.ArchiveFileName, $planFiles.Count)
                 $groupDeletedCount = 0
                 $groupDeleteErrors = 0
+                $deleteProcessed = 0
+                Write-ConsoleProgress -Stage 'Удаление исходных' -Processed 0 -Total $planTotalFiles -Detail $plan.ArchiveFileName -ExtraCounter $archiveExtraCounter -ForceRender
 
                 foreach ($srcFile in $planFiles) {
+                    $deleteProcessed++
                     # Защита: никогда не удалять созданный архив
                     if ($createdArchivePaths.Contains($srcFile.FullName)) {
+                        Write-ConsoleProgress -Stage 'Удаление исходных' -Processed $deleteProcessed -Total $planTotalFiles -Detail $srcFile.Name -ExtraCounter $archiveExtraCounter
                         continue
                     }
 
@@ -1669,7 +2150,10 @@ try {
                         $groupDeleteErrors++
                         Write-Log -Level 'WARNING' -Message ('Не удалось удалить исходный файл "{0}" после архивации: {1}' -f $srcFile.FullName, $_.Exception.Message)
                     }
+
+                    Write-ConsoleProgress -Stage 'Удаление исходных' -Processed $deleteProcessed -Total $planTotalFiles -Detail $srcFile.Name -ExtraCounter $archiveExtraCounter
                 }
+                Complete-ConsoleProgress -Stage 'Удаление исходных' -Processed $groupDeletedCount -Total $planTotalFiles -Detail $plan.ArchiveFileName -ExtraCounter $archiveExtraCounter
 
                 $totalFilesDeleted += $groupDeletedCount
                 $totalDeleteErrors += $groupDeleteErrors
@@ -1708,6 +2192,8 @@ catch {
     }
 }
 finally {
+    Clear-ConsoleProgress
+
     if (-not [string]::IsNullOrWhiteSpace($listFilePath) -and (Test-Path -LiteralPath $listFilePath -PathType Leaf)) {
         Remove-Item -LiteralPath $listFilePath -Force -ErrorAction SilentlyContinue
     }
